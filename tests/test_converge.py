@@ -180,7 +180,8 @@ def test_embedder_failure_completes_lexical_and_advances_checkpoint(make_corpus,
     idx.close()
 
 
-def test_converge_degraded_reason_surfaces_rate_limit(make_corpus, fake_embedder):
+def test_converge_degraded_reason_surfaces_rate_limit(make_corpus, fake_embedder, monkeypatch):
+    monkeypatch.setattr(ix, "_RATE_LIMIT_BACKOFF_SECONDS", (0, 0, 0))   # no real sleeps
     repo = make_corpus({"a.md": "# A\n\nalpha.\n"})
     idx = ix.build_index(repo, fake_embedder)
     _commit_file(repo, "c.md", "# C\n\nRATELIMITMARKER gamma.\n", "add c")
@@ -231,11 +232,17 @@ def test_authoring_host_overlay_indexes_uncommitted_without_advancing_checkpoint
     idx = ix.build_index(repo, fake_embedder)
     cp = idx.get_checkpoint()
     (repo / "draft.md").write_text("# Draft\n\nOVERLAYMARKER in progress.\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "draft.md"], check=True,
+                   capture_output=True)                  # stage the draft for preview
+    (repo / "loose.md").write_text("# Loose\n\nLOOSEMARKER untracked.\n", encoding="utf-8")
     res = converge.converge(repo, idx, fake_embedder, debounce_seconds=0, authoring_host=True)
     assert res.status == "converged"
     assert "draft.md" in res.overlay_paths
+    assert "loose.md" not in res.overlay_paths            # untracked is not admitted
     assert any(idx.get_chunk(c)["path"] == "draft.md"
                for c, _ in idx.lexical_search("OVERLAYMARKER", k=10))
+    assert not any(idx.get_chunk(c)["path"] == "loose.md"
+                   for c, _ in idx.lexical_search("LOOSEMARKER", k=10))
     assert res.chunks_embedded == 0 and res.docs_embedded == 0  # overlay is lexical-only
     assert idx.chunks_for_path("draft.md")
     assert set(idx.chunks_for_path("draft.md")).issubset(set(idx.stale_chunk_ids()))
@@ -324,3 +331,156 @@ def test_force_converge_ignores_fresh_debounce_stamp(make_corpus, fake_embedder)
     assert forced.status == "converged" and forced.replayed == 1
     assert "self.md" in idx.all_paths()                          # forced pass caught the self-write
     idx.close()
+
+
+# --- LS-4058 U4: converge --batch + the adaptive outcome in --json -----------
+
+def test_converge_reports_effective_batch_and_retries(make_corpus, fake_embedder,
+                                                      monkeypatch, capsys):
+    import json
+
+    from hypermnesic import cli
+
+    repo = make_corpus({f"n{i}.md": f"# N{i}\n\nmarker{i} body text.\n" for i in range(6)})
+    idx = ix.build_index(repo, fake_embedder)
+    ids = [r[0] for r in idx.conn.execute(
+        "SELECT chunk_id FROM chunks ORDER BY chunk_id LIMIT 5")]
+    idx.conn.executemany("DELETE FROM vec_chunks WHERE chunk_id=?", [(i,) for i in ids])
+    idx.conn.commit()
+    idx.close()
+
+    class ThrottledEmbedder:
+        model = fake_embedder.model
+        dim = fake_embedder.dim
+
+        def embed(self, texts):
+            if len(texts) > 2:
+                raise embed_mod.EmbeddingError("429 insufficient_quota", reason="rate_limited")
+            return fake_embedder.embed(texts)
+
+    monkeypatch.setattr(embed_mod, "OpenAIEmbedder", lambda **kw: ThrottledEmbedder())
+    monkeypatch.setattr(ix, "_RATE_LIMIT_BACKOFF_SECONDS", (0, 0, 0))
+
+    assert cli.main(["converge", str(repo), "--batch", "4", "--now", "--json"]) == 0
+
+    out = json.loads(capsys.readouterr().out)
+    assert out["chunks_embedded"] == 5
+    assert out["effective_batch"] == 2             # --batch 4 rejected, 2 won
+    assert out["rate_limit_retries"] == 1
+    assert out["degraded_lexical_only"] is False   # the drain recovered, not degraded
+
+
+# --- LS-4058 R3: early returns report the requested batch, not the default ----
+
+def test_batch_preserved_on_returns_before_the_dense_fill(make_corpus, fake_embedder,
+                                                        monkeypatch, capsys):
+    """``effective_batch`` is the working batch in force at the end, so a pass that
+    returns before the dense fill must still report the requested N — no 429 can have
+    shrunk it. The debounced result is the one the post-merge hook/callers read most,
+    so the dataclass default (128) there is a wrong value, not an uninformative one."""
+    import json
+
+    from hypermnesic import cli
+
+    repo = make_corpus({f"n{i}.md": f"# N{i}\n\nmarker{i} body text.\n" for i in range(3)})
+    ix.build_index(repo, fake_embedder)
+    monkeypatch.setattr(embed_mod, "OpenAIEmbedder", lambda **kw: fake_embedder)
+
+    # The non-debounced pass writes the stamp the default pass then trips over.
+    assert cli.main(["converge", str(repo), "--batch", "4", "--now", "--json"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["status"] == "converged" and first["effective_batch"] == 4
+
+    assert cli.main(["converge", str(repo), "--batch", "4", "--json"]) == 0
+    debounced = json.loads(capsys.readouterr().out)
+    assert debounced["status"] == "debounced"
+    assert debounced["effective_batch"] == 4       # not the dataclass default 128
+    assert debounced["rate_limit_retries"] == 0
+
+    # The other pre-dense-fill early return reports N too (needs a non-empty delta).
+    _commit_file(repo, "late.md", "# Late\n\nlate body.\n", "late")
+    idx = ix.Index(ix.state_dir_for(repo) / "index.db")
+    try:
+        res = converge.converge(repo, idx, fake_embedder, debounce_seconds=0,
+                                max_delta_files=0, batch=8)
+    finally:
+        idx.close()
+    assert res.status == "oversized_delta"
+    assert res.effective_batch == 8
+    assert res.rate_limit_retries == 0
+
+
+# --- LS-4075 R3/R5: dense-maintenance deferral and the public 32 cap ---------
+
+def test_dense_mutex_busy_preserves_lexical_progress_and_no_embed(make_corpus, fake_embedder):
+    repo = make_corpus({"a.md": "# A\n\nalpha.\n"})
+    idx = ix.build_index(repo, fake_embedder)
+    _commit_file(repo, "b.md", "# B\n\nBUSYMARKER beta.\n", "add b")
+    counting = _CountingEmbedder(fake_embedder)
+
+    held = serialize.dense_maintenance_lock(ix.state_dir_for(repo)).acquire()
+    try:
+        res = converge.converge(repo, idx, counting, debounce_seconds=0)
+    finally:
+        held.release()
+
+    assert res.status == "converged"
+    assert res.replayed == 1 and res.checkpoint_advanced
+    assert res.chunks_embedded == 0 and res.docs_embedded == 0
+    assert res.dense_deferred is True and res.dense_deferred_reason == "lock_busy"
+    assert counting.texts == []                     # zero paid calls under contention
+    assert any(idx.get_chunk(c)["path"] == "b.md"
+               for c, _ in idx.lexical_search("BUSYMARKER", k=10))
+    idx.close()
+
+
+def test_scheduled_and_convergence_payloads_capped_at_32(make_corpus, fake_embedder):
+    assert config.CONVERGE_EMBED_BUDGET == 32
+    files = {f"doc{i:02d}.md": f"# Doc {i}\n\nmarker{i} body text.\n" for i in range(70)}
+    repo = make_corpus(files)
+    idx = ix.build_index(repo, fake_embedder)
+    ids = [r[0] for r in idx.conn.execute(
+        "SELECT chunk_id FROM chunks ORDER BY chunk_id LIMIT 65")]
+    idx.conn.executemany("DELETE FROM vec_chunks WHERE chunk_id=?", [(i,) for i in ids])
+    idx.conn.execute("DELETE FROM vec_docs")
+    idx.conn.commit()
+
+    sizes: list[int] = []
+
+    class Recorder:
+        model = fake_embedder.model
+        dim = fake_embedder.dim
+
+        def embed(self, texts):
+            sizes.append(len(texts))
+            return fake_embedder.embed(texts)
+
+    scheduled = ix.embed_stale(idx, repo, Recorder(), batch=32, budget=32)
+    assert scheduled["chunks_embedded"] == 32 and scheduled["docs_embedded"] == 32
+    assert sizes and max(sizes) <= 32
+
+    _commit_file(repo, "doc00.md", "# Doc 0\n\nCHANGED payload body.\n", "edit doc00")
+    sizes.clear()
+    res = converge.converge(repo, idx, Recorder(), debounce_seconds=0)
+    assert res.status == "converged"
+    assert sizes and max(sizes) <= 32               # pre-query fill stays at the 32 cap
+    assert res.chunks_embedded <= 32 and res.docs_embedded <= 32
+    idx.close()
+
+
+# --- LS-4451: a hook run from a linked worktree must not move the checkpoint --
+
+def test_converge_ignores_ambient_git_dir_from_linked_worktree(
+        make_corpus, make_linked_worktree, fake_embedder, monkeypatch):
+    repo = make_corpus({"a.md": "# A\n\nalpha.\n"})
+    idx = ix.build_index(repo, fake_embedder)
+    try:
+        _wt, gitdir, head_a, head_b = make_linked_worktree(repo, {"b.md": "# B\n\nbeta.\n"})
+        assert head_b != head_a                      # control: the lane really diverged
+        monkeypatch.setenv("GIT_DIR", str(gitdir))
+        res = converge.converge(repo, idx, fake_embedder, debounce_seconds=0)
+        assert res.head == head_a
+        assert res.checkpoint_advanced is False
+        assert idx.get_checkpoint() == head_a
+    finally:
+        idx.close()

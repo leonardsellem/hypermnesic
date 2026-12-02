@@ -7,7 +7,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from hypermnesic import client_guidance, config
+from hypermnesic import _gitenv, client_guidance, config
 from hypermnesic import index as index_mod
 
 
@@ -208,14 +208,8 @@ def _skipped(check_id: str, category: str, summary: str, code: str) -> Diagnosti
 
 def _is_git_repo(repo: Path) -> bool:
     cp = subprocess.run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
-                        capture_output=True, text=True)
+                        capture_output=True, text=True, env=_gitenv.clean_env())
     return cp.returncode == 0 and cp.stdout.strip() == "true"
-
-
-def _git_head(repo: Path) -> str | None:
-    cp = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
-                        capture_output=True, text=True)
-    return cp.stdout.strip() if cp.returncode == 0 and cp.stdout.strip() else None
 
 
 def _index_fresh(repo: Path, idx_path: Path) -> bool | None:
@@ -227,7 +221,7 @@ def _index_fresh(repo: Path, idx_path: Path) -> bool | None:
             idx.close()
     except Exception:
         return False
-    head = _git_head(repo)
+    head = index_mod._git_head(repo)
     return checkpoint == head if head else None
 
 

@@ -166,8 +166,10 @@ It prints milestone checks, your endpoint URL, and login instructions. `--resour
 defaults to `--public-url`; pass it only when the OAuth resource identifier differs.
 `doctor` and `status` report local index health, remote reach, OAuth discovery, auth
 challenge, write availability, dense key source/state, vector coverage, and client-specific
-next actions without mutating state. Read tools also expose `degraded_reason`; after an
-embedding 429 they cool down provider calls while continuing to serve lexical/graph results.
+next actions without mutating state. Read tools also expose `degraded_reason`; a dense fill
+that meets a 429 halves the request batch and retries (0.25 s → 0.5 s → 1 s) before giving
+up, and after a persistent failure provider calls cool down while lexical/graph results keep
+serving.
 Dense key lookup is repo-scoped: process
 `OPENAI_API_KEY` wins, otherwise the target vault's gitignored `.env` is used even when the
 command or MCP server starts from another working directory. Live OpenAI smoke checks stay
@@ -262,9 +264,28 @@ and the surfaces built on top:
 - **Hybrid retrieval** — SQLite **FTS5** (lexical) fused with **sqlite-vec** KNN (dense;
   OpenAI `text-embedding-3-large` at **1536 dims**) via RRF, degrading gracefully to
   lexical-only when embeddings are down.
+- **One admission rule, reconciled** — every index lane reads the same eligible set: tracked,
+  stage-0 regular Markdown, not denied by root/nested `.gitignore` rules under Git semantics,
+  outside the hard-skip directories; a non-Git corpus keeps ordinary discovery. Each successful
+  pass reconciles the projection against that set (at unchanged `HEAD` too), so an ignored,
+  vanished or non-regular path loses its chunk/doc/FTS/dense rows atomically, and a re-admitted
+  file reappears without a Markdown diff. Untracked drafts stay on disk; stage one for an
+  authoring-host lexical preview, commit for replica/dense recall.
+- **Authority tier, not new scoring** — archive (`_archive/`), review scratch and generated
+  output (root `reports/`/`state/`, any `openwiki/`) are secondary: they follow primary hits and
+  never pad a one/two-primary result. The RRF weights, `k0`, candidate budget and recency
+  behaviour are unchanged.
 - **Read-time convergence** — every read first catches the index up to `HEAD`, invalidates
   doc-surface vectors for changed markdown files, and closes a bounded slice of the dense lag
-  for chunks and doc surfaces, so recall stays fresh without a manual reindex.
+  for chunks and doc surfaces (at most 32 of each), so recall stays fresh without a manual
+  reindex. A re-chunked file keeps the vectors of its unchanged chunks, so only new or edited
+  chunks enter the lag.
+- **Bounded dense drain** — `hypermnesic embed --batch 32 --budget 32` processes at most 32
+  successful chunk inputs and 32 doc surfaces per pass, commits every successful subrequest
+  immediately (the next pass resumes only what is missing), and reports actual counts,
+  `stale_left`/`docs_stale_left` and a status discriminator as one validated JSON object. An
+  unrecovered 429 exits nonzero with sanitized provider code/type and `account_state:
+  unverified`; `hypermnesic embed` without `--budget` still drains the whole backlog.
 - **Two serving lanes** —
   1. a single **public OAuth MCP endpoint** at `/mcp` (Tailscale-funnel'd HTTPS; OAuth 2.1
      with DCR + PKCE; **read tools always, the gated `commit_note` write tool by scope**),
@@ -361,7 +382,12 @@ uv run python scripts/license_scan.py   # zero AGPL/GPL/SSPL *dependency* gate
 ## Credentials
 
 The OpenAI key is read from `OPENAI_API_KEY` (env var or a gitignored repo-root `.env`). It is
-never written to the index, the audit log, or any output. The OAuth consent secret lives only in
+never written to the index, the audit log, or any output. An optional hard ceiling on embedding
+spend is configured with `HYPERMNESIC_SPEND_ENVELOPE` — an absolute path to an existing state
+file, reserving before every provider call and refusing when unusable; absent means unchanged
+behavior (see the [configuration
+reference](docs/reference/configuration.md#spend-envelope-optional-hard-ceiling-on-embeddings)).
+The OAuth consent secret lives only in
 an owner-only env file. Public-lane OAuth client/token runtime state is stored in owner-only
 `.hypermnesic/cloud-oauth-state.json` so clients can refresh across service restarts; it is never
 logged or committed.

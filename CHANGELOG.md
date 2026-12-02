@@ -14,12 +14,119 @@ its own changelog and version.
 
 ## [Unreleased]
 
+### Added
+- **Index hygiene: one admission rule, reconciled projection, authority tiers (LS-4167,
+  2026-11-18).** Every index lane (full build, delta replay, replica catch-up, convergence,
+  the authoring overlay, the dense drain and the synchronous write projection) now reads the
+  same eligible path set: tracked stage-0 regular Markdown, not denied by root/nested
+  `.gitignore` rules under Git semantics (a tracked-but-ignored file is excluded too),
+  outside the hard-skip directories, never a symlink/gitlink or below one. Git's own matcher
+  does the ignore evaluation — no new dependency, one batched NUL-delimited call per pass —
+  with a private scratch Git directory for pinned commits and non-Git corpora. Untracked
+  drafts are not indexed (stage for an authoring-host lexical preview, commit for
+  replica/dense recall). Every successful pass reconciles the union of `chunks.path` and
+  `docs.path` against that set, removing `chunks`/`docs`/FTS/`vec_chunks`/`vec_docs` rows in
+  one SQLite transaction — at unchanged `HEAD` too, so a `.gitignore` edit needs no Markdown
+  diff; a failed enumeration or committed read is retryable, never prunes and never publishes
+  a checkpoint. Default retrieval now stably partitions candidates by authority *before*
+  content dedup: `_archive/`, `jude-scratch/`, the named review/snapshot subtrees, root
+  `reports/`/`state/` and any `openwiki/` are secondary, fill positions 4+ only after three
+  primary hits, and never pad a one/two-primary result. RRF weights, `k0`, candidate budget
+  and recency are untouched. Adds the opt-in operator-only G4 gate
+  `scripts/check_index_hygiene.py` (read-only source snapshot, scratch-clone rebuild,
+  census + three-arm five-query replay; paid, owner-granted).
+- **Optional spend envelope on the one embedding provider seam (LS-4075, 2026-11-11).**
+  Set `HYPERMNESIC_SPEND_ENVELOPE` to an **existing** state file and every physical
+  embeddings request — CLI, `serve`, the cloud lane, convergence-driven reads, the
+  scheduled/manual drain and the startup smoke check — must first append a durable,
+  non-renewing **reservation** to it, under one adjacent `<state>.lock` that spans read →
+  validate → append → atomic fsync'd write, so independent processes cannot oversubscribe
+  the same ceiling. The bound is the published rate for the pinned model
+  (`text-embedding-3-large`: 0.13 USD/1M tokens) on a pessimistic token bound —
+  `ceil((utf8_bytes + inputs) * 13 / 100)` micro-USD per physical request — and it is never
+  refunded on success, provider failure, crash or unknown outcome: a reserve that bounds
+  exposure, not an invoice. `limit_micro_usd` is a whole-outcome maximum (never per day, per
+  process or per run) and the cumulative total is always derived from the `reservations`
+  list. The state holds counters only (no input text, no credential), must be owner-owned
+  and not group/other-writable, is never auto-created or reset, and refuses `expired`,
+  `exhausted`, `locked`, `missing`, `corrupt`, type/range-invalid, structurally-full and
+  unapproved-model states **before any SDK I/O** with a classified `spend_envelope_*` reason —
+  never reported as a 429. A set-but-empty or relative value is a refusal too, never a silent
+  disable, so a bare `HYPERMNESIC_SPEND_ENVELOPE=` line cannot leave the process spending
+  uncapped. In that mode the SDK's own retries are `0` and the client is rebuilt from the same
+  decision point as the reservation, so every physical attempt (including the adaptive drain's
+  own 429 retry) reserves separately. Unset, behavior is unchanged.
+  Dense refusals degrade reads to lexical/graph (`degraded_reason` is the envelope reason).
+- **Bounded, paced, resumable dense drain with one honest report (LS-4075, 2026-11-11).**
+  `hypermnesic embed --batch 32 --budget 32` now caps **both** lanes at 32 successful
+  inputs per pass (chunk vectors and doc-surface vectors), commits every successful
+  adaptive subrequest immediately through the existing write paths, and resumes only what
+  is still missing — a later failure can no longer discard paid vectors. `--json` emits one
+  validated report on success, clean no-op, lock deferral and caught failure: `status`
+  (`complete`/`noop`/`budget_partial`/`lock_busy`/`failed`), actual per-lane counters,
+  `effective_batch`, `rate_limit_retries`, `stale_left`, `docs_stale_left`, `reason`,
+  sanitized `provider_code`/`provider_type` (reported provider metadata, bounded and
+  allowlisted — never a raw body, input text or secret) and `account_state: unverified`.
+  Budget exhaustion and clean deferrals exit 0 with distinguishable non-completion statuses;
+  an unrecovered one-input 429 — quota-coded or unknown — exits 1 with the real partial
+  progress, and an invalid report is itself a nonzero reporting failure. The non-JSON
+  rate-limited stderr line and exit behavior are unchanged. The public convergence budget
+  drops to the same 32 inputs per lane (`CONVERGE_EMBED_BUDGET`), so a question is never
+  preceded by a 128-input bulk burst. Bulk dense work (full isolated rebuild, direct
+  `build_index`, CLI `index`/`init`/`reindex`, scheduled/CLI drain, convergence and
+  `catch_up` replay) now shares one non-blocking `.hypermnesic/dense-maintenance.lock`;
+  contention returns a named deferral with zero paid calls while narrow `commit_note`
+  writes and atomic swap/reopen behavior stay untouched. Convergence and `catch_up`
+  replay preserve their lexical delta on dense-maintenance contention and expose
+  `dense_deferred`; a held `index.lock` (drain/build) yields a named deferral rather than
+  raising into the local-proof read path. The MCP `search` payload carries
+  `dense_deferred`/`dense_deferred_reason` so a deferred dense pass is never mistaken for
+  full dense coverage. The redundant pre-lock startup
+  smoke was removed, so a zero-work pass makes zero provider calls. The candidate also
+  carries the installed main-branch `.worktrees` index exclusion (PR120), re-integrated by
+  merge.
+- **Adaptive embedding drain, `--batch`, and a retryable rate-limit surface (LS-4058, 2026-11-07).**
+  A dense drain that answers a provider 429 — including `insufficient_quota` /
+  `credit_balance_exhausted`, which the provider reuses for rate pressure — now halves the
+  request batch (128 → 64 → … → 1), re-chunks the pending texts, backs off 0.25 / 0.5 / 1 s,
+  clears the embedder cooldown for that one retry, and keeps the winning size for the rest
+  of the run; only a one-input request that still 429s fails, leaving the cooldown armed for
+  later read-path callers. `hypermnesic embed` and `hypermnesic converge` take `--batch N`
+  (default 128, `N >= 1`) and report `effective_batch` and `rate_limit_retries` in `--json`
+  (`embed --json` also reports `stale_left`), so one `hypermnesic embed <vault> --json` run
+  drains a backlog and ends `stale_left: 0`. A rate-limited or cooled-down `embed` failure
+  now prints one plain retryable stderr line and exits 1 instead of a traceback echoing the
+  provider's "no credits" text as fact. `converge` still degrades to lexical
+  (`degraded_reason: "rate_limited"`) and never raises on the read path.
+
 ### Fixed
+- **Re-chunking a document preserves the dense vectors of its unchanged chunks
+  (LS-4075, 2026-11-13).** `Index.upsert_lexical` now matches old and new chunks by
+  `(heading, text)` and carries the stored float32 vector over to the new row, so an edit
+  only leaves the new/changed chunks stale: appending a few lines to an 877-chunk log no
+  longer drops all 877 vectors and resets a paced dense drain. Removed chunks drop with
+  their vectors; the doc-surface vector is still invalidated so the bounded drain
+  refreshes it. No schema change.
 - **Worktree checkouts no longer enter the read index.** `.worktrees/` holds git
   checkouts of the same vault, so every note there was a stale duplicate: on the
   owner's brain repo they were 46% of indexed documents and outranked the canonical
   page. `.worktrees` joins the skip dirs (`.git`, `.hypermnesic`, `node_modules`,
   `__pycache__`, `.obsidian`); a reindex drops the copies already recorded.
+
+## [0.3.1] - 2026-12-02
+
+### Fixed
+- **A merge inside a linked worktree no longer advances the canonical index
+  checkpoint (LS-4451).** Git exports `GIT_DIR` (the worktree's gitdir) to hooks
+  run from that worktree; every `git -C <repo>` in `index`, `ingest` and `doctor`
+  inherited it and read the WORKTREE's HEAD and index, so `converge` wrote a lane
+  commit as `meta.checkpoint_sha` of the canonical index and the strict freshness
+  sensor then reported `VAULT_RECALL_GRAPH_INVALID` for every tick until the next
+  canonical convergence. Every git spawn now runs with `GIT_DIR`, `GIT_WORK_TREE`
+  and `GIT_INDEX_FILE` stripped (`_gitenv.clean_env`), `doctor` reuses
+  `index._git_head` instead of its own copy, and the generated `post-merge` block
+  is prefixed with `env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE` so an older
+  wheel is covered too. Checkpoint and freshness sensor semantics are unchanged.
 
 ## [0.3.0] - 2026-09-23
 

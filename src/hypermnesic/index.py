@@ -17,14 +17,17 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import sqlite_vec
 
-from hypermnesic import config, ingest, serialize
+from hypermnesic import _gitenv, config, ingest, serialize
+from hypermnesic import embed as embed_mod
 
 STATE_DIRNAME = ".hypermnesic"
 _BATCH = 128
+_RATE_LIMIT_BACKOFF_SECONDS = (0.25, 0.5, 1.0)
 _FTS_TEXT_VERSION = "2"
 _LEXICAL_FALLBACK_STOPWORDS = {
     "a", "an", "and", "are", "about", "do", "for", "in", "is", "it", "of", "on",
@@ -46,7 +49,7 @@ def _git_head(repo: Path) -> str | None:
     try:
         out = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "HEAD"],
-            capture_output=True, text=True, check=True,
+            capture_output=True, text=True, check=True, env=_gitenv.clean_env(),
         ).stdout.strip()
         return out or None
     except (FileNotFoundError, subprocess.CalledProcessError):
@@ -246,11 +249,23 @@ class Index:
         lexically immediately; dense vectors catch up in a later async embed pass
         (AE5). Removes the path's stale chunk/FTS/vec rows first, and invalidates
         its doc-surface vector so bounded dense fill refreshes changed docs too.
+
+        An unchanged chunk (same heading+text) keeps its stored dense vector, so
+        a small edit only makes the new/changed chunks stale — a full-doc edit
+        must not throw away a doc's embedded chunks (LS-4075 G4: LOG.md re-chunk
+        reset the whole 878-chunk missing-vector count).
         """
         c = self.conn
-        old = [r[0] for r in c.execute(
-            "SELECT chunk_id FROM chunks WHERE path=?", (path,)).fetchall()]
-        for cid in old:
+        old_ids: list[int] = []
+        reusable: dict[tuple[str, str], list[bytes]] = {}
+        for cid, heading, text, emb in c.execute(
+                "SELECT c.chunk_id, c.heading, c.text, v.embedding FROM chunks c "
+                "LEFT JOIN vec_chunks v ON v.chunk_id = c.chunk_id WHERE c.path=?",
+                (path,)).fetchall():
+            old_ids.append(cid)
+            if emb is not None:
+                reusable.setdefault((heading or "", text), []).append(emb)
+        for cid in old_ids:
             c.execute("DELETE FROM chunks WHERE chunk_id=?", (cid,))
             c.execute("DELETE FROM fts_chunks WHERE rowid=?", (cid,))
             c.execute("DELETE FROM vec_chunks WHERE chunk_id=?", (cid,))
@@ -262,6 +277,10 @@ class Index:
                 (ch.path, ch.ord, ch.heading, ch.text))
             cid = cur.lastrowid
             c.execute("INSERT INTO fts_chunks (rowid, text) VALUES (?, ?)", (cid, _fts_text(ch)))
+            reused = reusable.get((ch.heading or "", ch.text))
+            if reused:  # copy the stored float32 blob — byte-identical, no re-embed
+                c.execute("INSERT INTO vec_chunks (chunk_id, embedding) VALUES (?, ?)",
+                          (cid, reused.pop()))
             new_ids.append(cid)
         c.commit()
         return new_ids
@@ -283,8 +302,13 @@ class Index:
         cur = self.conn.execute("DELETE FROM vec_docs WHERE doc_id=?", (row[0],))
         return cur.rowcount > 0
 
-    def remove_path(self, path: str) -> None:
+    def remove_path(self, path: str, *, commit: bool = True) -> None:
         """Drop all index rows for a path (chunks/FTS/vec + doc lane)."""
+        self._remove_path_rows(path)
+        if commit:
+            self.conn.commit()
+
+    def _remove_path_rows(self, path: str) -> None:
         c = self.conn
         for cid in [r[0] for r in c.execute(
                 "SELECT chunk_id FROM chunks WHERE path=?", (path,)).fetchall()]:
@@ -295,7 +319,45 @@ class Index:
         if row:
             c.execute("DELETE FROM vec_docs WHERE doc_id=?", (row[0],))
             c.execute("DELETE FROM docs WHERE path=?", (path,))
-        c.commit()
+
+    def remove_paths(self, paths: list[str]) -> int:
+        """Drop many paths in ONE transaction across all five content tables.
+
+        An exception anywhere rolls every deletion back, so a failed reconcile
+        can never leave a half-pruned plan projection (R2/U2).
+        """
+        try:
+            for path in paths:
+                self._remove_path_rows(path)
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+        return len(paths)
+
+    def indexed_paths(self) -> set[str]:
+        """The union of ``chunks.path`` and ``docs.path`` — docs-only rows included."""
+        return {r[0] for r in self.conn.execute(
+            "SELECT path FROM chunks UNION SELECT path FROM docs").fetchall()}
+
+    def overlay_paths(self) -> set[str]:
+        row = self.conn.execute(
+            "SELECT value FROM meta WHERE key='overlay_paths'").fetchone()
+        if not row or not row[0]:
+            return set()
+        import json
+        try:
+            return set(json.loads(row[0]))
+        except ValueError:
+            return set()
+
+    def set_overlay_paths(self, paths: list[str]) -> None:
+        import json
+
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('overlay_paths', ?)",
+            (json.dumps(sorted(set(paths))),))
+        self.conn.commit()
 
     def all_paths(self) -> set[str]:
         return {r[0] for r in self.conn.execute("SELECT DISTINCT path FROM chunks").fetchall()}
@@ -429,9 +491,11 @@ class Index:
         self._conn.close()          # closing must never trigger a reopen
 
 
-def _is_md(path: str) -> bool:
-    parts = Path(path).parts
-    return path.endswith(".md") and not any(p in ingest._SKIP_DIRS for p in parts)
+def _is_md(path: str, eligible: set[str] | None = None) -> bool:
+    """Markdown admission. With ``eligible`` the Pinned/worktree admission set
+    decides; without it, the syntactic rule only (change parsing must keep
+    deletions visible for cleanup)."""
+    return ingest.is_markdown(path) if eligible is None else path in eligible
 
 
 def _changed_md_since(repo: Path, old: str, new: str) -> list[tuple[str, str]]:
@@ -440,7 +504,7 @@ def _changed_md_since(repo: Path, old: str, new: str) -> list[tuple[str, str]]:
         # octal-escaped+quoted, so _is_md matches them and they are not silently dropped.
         ["git", "-C", str(repo), "-c", "core.quotepath=false",
          "diff", "--name-status", f"{old}..{new}"],
-        capture_output=True, text=True, check=True).stdout
+        capture_output=True, text=True, check=True, env=_gitenv.clean_env()).stdout
     changes: list[tuple[str, str]] = []
     for line in out.splitlines():
         parts = line.split("\t")
@@ -448,36 +512,79 @@ def _changed_md_since(repo: Path, old: str, new: str) -> list[tuple[str, str]]:
             changes += [("D", parts[1]), ("A", parts[2])]
         elif len(parts) >= 2:
             changes.append((parts[0][0], parts[1]))
-    return [(s, p) for s, p in changes if _is_md(p)]
+    # Deletions/renames stay in the list even when the path is now ineligible:
+    # reconciliation needs them for cleanup (R2).
+    return [(s, p) for s, p in changes if p.endswith(".md")]
 
 
 def _md_files_at(repo: Path, sha: str) -> list[str]:
-    out = subprocess.run(["git", "-C", str(repo), "-c", "core.quotepath=false",
-                          "ls-tree", "-r", "--name-only", sha],
-                         capture_output=True, text=True, check=True).stdout
-    return [p for p in out.splitlines() if _is_md(p)]
+    return sorted(ingest.admitted_paths_at(Path(repo), sha))
 
 
 def catch_up(idx: Index, repo: Path, *, embedder=None) -> dict:
     """Delta-replay the index to HEAD from its SHA checkpoint (R10).
 
-    Replays only files changed since the checkpoint (a full ls-tree if the
+    Replays only files changed since the checkpoint (a full eligible scan if the
     checkpoint is missing/unknown), reading **committed** content (`git show
     HEAD:path`) so it is a pure projection of the committed tree — independent of
     a dirty working tree. Deletes vanished paths. Lexical+graph are replayed
     synchronously; dense embeddings are an async follow-up (pass ``embedder`` to
     also refresh vectors for changed files). Advances the checkpoint to HEAD.
+
+    Reconciliation runs on every successful pass, including an unchanged HEAD and
+    a non-Git corpus: stale rows always lose to the current admissible set.
+
+    When ``embedder`` is passed this is a dense-fill entrypoint, so it takes the
+    shared dense-maintenance exclusion first (non-blocking). Contention still
+    replays the lexical delta (the same progress convergence preserves) with the
+    dense step deferred: the result is a named ``lock_busy`` deferral carrying the
+    replayed count, with zero paid calls.
     """
-    head, cp, have_cp, changes = changes_since_checkpoint(idx, repo)
-    if head is None:
-        return {"status": "no-git", "replayed": 0}
-    if changes is None:
-        return {"status": "current", "replayed": 0, "to": head}
-    lock = serialize.FileLock(idx.db_path.parent / "index.lock").acquire()  # single indexer
     try:
-        return replay_changes(idx, repo, head, cp, changes, embedder=embedder, have_cp=have_cp)
+        head, cp, have_cp, changes = changes_since_checkpoint(idx, repo)
+    except ingest.AdmissionError as exc:
+        return {"status": "enumeration_failed", "replayed": 0, "reason": str(exc)}
+    maintenance = None
+    dense_deferred = False
+    if embedder is not None:
+        maintenance = serialize.dense_maintenance_lock(idx.db_path.parent)
+        try:
+            maintenance.acquire()
+        except serialize.LockBusyError:
+            dense_deferred = True
+            maintenance = None
+    try:
+        try:
+            lock = serialize.FileLock(idx.db_path.parent / "index.lock").acquire()
+        except serialize.LockBusyError:
+            # A real drain/build holds maintenance then index.lock for its whole
+            # run: catch_up must return a named deferral, never raise into the
+            # local-proof read path.
+            return {"status": "lock_busy", "replayed": 0,
+                    "dense_deferred": dense_deferred,
+                    "reason": "index_writer_busy"}
+        try:
+            result = replay_changes(
+                idx, repo, head, cp, changes or [],
+                embedder=None if dense_deferred else embedder, have_cp=have_cp)
+        except ingest.AdmissionError as exc:
+            result = {"status": "enumeration_failed", "replayed": 0, "reason": str(exc)}
+        finally:
+            lock.release()
+        if result["status"] == "replayed":
+            if head is None:                   # standalone corpus: reconciled, no SHA lane
+                result = {"status": "no-git", "replayed": 0,
+                          "removed": result.get("removed", 0)}
+            elif changes is None:              # already current, but reconciled anyway
+                result = {"status": "current", "replayed": 0, "to": head,
+                          "removed": result.get("removed", 0)}
+        if dense_deferred and changes is not None:
+            result = {**result, "status": "lock_busy", "dense_deferred": True,
+                      "reason": "dense_maintenance_busy"}
+        return result
     finally:
-        lock.release()
+        if maintenance is not None:
+            maintenance.release()
 
 
 def changes_since_checkpoint(idx: Index, repo: Path):
@@ -496,57 +603,132 @@ def changes_since_checkpoint(idx: Index, repo: Path):
         return (head, cp, True, None)
     have_cp = bool(cp) and subprocess.run(
         ["git", "-C", str(repo), "cat-file", "-t", cp or ""],
-        capture_output=True, text=True).stdout.strip() == "commit"
+        capture_output=True, text=True, env=_gitenv.clean_env()).stdout.strip() == "commit"
     changes = (_changed_md_since(repo, cp, head) if have_cp
                else [("A", p) for p in _md_files_at(repo, head)])
     return (head, cp, have_cp, changes)
 
 
-def replay_changes(idx: Index, repo: Path, head: str, cp: str | None,
+def replay_changes(idx: Index, repo: Path, head: str | None, cp: str | None,
                    changes: list[tuple[str, str]], *, embedder=None,
-                   have_cp: bool = True) -> dict:
+                   have_cp: bool = True, authoring: bool = False) -> dict:
     """Lock-free delta-replay of a precomputed change set — the caller MUST hold
     the single-indexer lock. Advances the checkpoint to ``head``. ``converge``
     calls this while holding the lock; :func:`catch_up` wraps it with the lock
-    for standalone callers."""
-    return _replay(idx, Path(repo), head, cp, changes, embedder, have_cp)
+    for standalone callers.
+
+    ``authoring`` reconciles against the worktree (staged drafts, uncommitted
+    deletions and dirty ignore rules apply); the default is the pinned replica
+    projection, which never sees local deletions or dirty rules (R1/R2).
+    """
+    return _replay(idx, Path(repo), head, cp, changes, embedder, have_cp, authoring)
 
 
-def _replay(idx, repo, head, cp, changes, embedder, have_cp) -> dict:
-    for status, path in changes:
-        if status == "D":
-            idx.remove_path(path)
-            continue
-        shown = subprocess.run(["git", "-C", str(repo), "-c", "core.quotepath=false",
-                                "show", f"{head}:{path}"], capture_output=True, text=True)
-        if shown.returncode != 0:
-            # transient git failure (object missing, pruned, corrupt) — leave the path's
-            # existing index rows intact rather than blanking them with empty content.
-            continue
-        chunks = ingest.chunks_for_text(path, shown.stdout)
+def _committed_text(repo: Path, head: str, path: str) -> str | None:
+    shown = subprocess.run(["git", "-C", str(repo), "-c", "core.quotepath=false",
+                            "show", f"{head}:{path}"], capture_output=True, text=True,
+                           env=_gitenv.clean_env())
+    return shown.stdout if shown.returncode == 0 else None
+
+
+def _disk_text(repo: Path, path: str) -> str | None:
+    try:
+        return (repo / path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _admitted_for_pass(repo: Path, head: str | None, authoring: bool) -> set[str]:
+    """The membership set one pass reconciles against (never a partial walk)."""
+    if authoring or head is None:
+        admitted = ingest.enumerate_markdown(repo)
+        if authoring and head is not None:                 # sparse omission ≠ deletion
+            admitted |= ingest.missing_but_protected(repo)
+        return admitted
+    return ingest.admitted_paths_at(repo, head)
+
+
+def _replay(idx, repo, head, cp, changes, embedder, have_cp, authoring=False) -> dict:
+    repo = Path(repo)
+    admitted = _admitted_for_pass(repo, head, authoring)
+    # A sparse omission is absent by design (R2), so its committed blob is the page,
+    # never a failed disk read.
+    protected = ingest.missing_but_protected(repo) if (authoring and head) else set()
+    indexed = idx.indexed_paths()
+    failed = False
+    replayed = 0
+    touched: list[tuple[str, list[ingest.Chunk]]] = []
+
+    def _project(path: str, *, committed: bool) -> bool:
+        if path in protected:
+            text = _committed_text(repo, head, path)
+        elif committed and head:
+            text = _committed_text(repo, head, path)
+        elif authoring or not head:
+            text = _disk_text(repo, path)     # staged/newly eligible authoring paths
+        else:
+            text = _committed_text(repo, head, path)
+        if text is None:
+            return False                     # a failed blob read is not an empty page
+        chunks = ingest.chunks_for_text(path, text)
         idx.upsert_lexical(path, chunks)
-        if embedder is not None and chunks:
+        touched.append((path, chunks))
+        return True
+
+    for status, path in changes:
+        if status == "D" or not _is_md(path, admitted):
+            continue                         # deletion/ineligible → reconciliation below
+        if _project(path, committed=True):
+            replayed += 1
+        else:
+            failed = True
+
+    # Newly eligible with no Markdown diff (ignore rule removed, file restored,
+    # staged draft): project lexically now; the bounded dense fill handles the
+    # vectors later.
+    seen = {path for path, _ in touched}
+    for path in sorted(admitted - indexed - seen):
+        if not _project(path, committed=False):
+            failed = True
+
+    if failed:
+        # Incomplete pass: no prune, no checkpoint — the next pass retries.
+        return {"status": "blob_read_failed", "replayed": replayed, "removed": 0,
+                "from": cp, "to": head, "full": bool(head) and not have_cp,
+                "advanced": False}
+    removed = idx.remove_paths(sorted(indexed - admitted))
+    if embedder is not None:                 # dense fill only after a complete reconcile
+        for path, chunks in touched:
+            if not chunks:
+                continue
             vectors = embedder.embed([c.text for c in chunks])
             cids = idx.chunks_for_path(path)
             for cid, vec in zip(cids, vectors, strict=False):
                 idx.conn.execute("INSERT OR REPLACE INTO vec_chunks (chunk_id, embedding) "
                                  "VALUES (?, ?)", (cid, sqlite_vec.serialize_float32(vec)))
             idx.conn.commit()
-    idx.set_checkpoint(head)
-    return {"status": "replayed", "replayed": len(changes), "from": cp, "to": head,
-            "full": not have_cp}
+    if head:
+        idx.set_checkpoint(head)
+    return {"status": "replayed", "replayed": replayed, "removed": removed,
+            "from": cp, "to": head, "full": not have_cp,
+            "advanced": bool(head) and cp != head}
 
 
-def _doc_surface_for_projection(repo: Path, path: str) -> str | None:
+def _doc_surface_for_projection(repo: Path, path: str,
+                                admitted: set[str] | None = None) -> str | None:
     """Return the doc surface for the committed projection, falling back off-git.
 
     Git-backed indexes are projections of HEAD, not of a dirty working tree. The
     fallback preserves embed_stale behavior for non-git/local scratch corpora.
+    ``admitted`` (when given) refuses a path the current pass did not admit.
     """
+    if admitted is not None and path not in admitted:
+        return None
     head = _git_head(repo)
     if head:
         shown = subprocess.run(["git", "-C", str(repo), "-c", "core.quotepath=false",
-                                "show", f"{head}:{path}"], capture_output=True, text=True)
+                                "show", f"{head}:{path}"], capture_output=True, text=True,
+                               env=_gitenv.clean_env())
         if shown.returncode != 0:
             return None
         raw = shown.stdout
@@ -558,6 +740,57 @@ def _doc_surface_for_projection(repo: Path, path: str) -> str | None:
     return ingest.doc_surface(raw, path) or None
 
 
+def _embed_resilient(embedder, texts: list[str], stats: dict, on_success=None):
+    """Embed ``texts`` in adaptive batches, halving the batch on a 429 (LS-4058).
+
+    ``stats["batch"]`` is the working batch for the pass: it starts at the
+    configured/CLI batch, halves on each ``rate_limited`` failure, and the size
+    that last worked stays in force for the rest of the run.
+    ``stats["rate_limit_retries"]`` counts one per 429-triggered
+    halving-and-retry. The pending texts are re-chunked at the smaller size
+    after each halving; a one-input request that still answers 429 re-raises,
+    leaving the cooldown armed for later read-path callers. The cooldown armed
+    by *this* 429 is cleared for the retry (via ``clear_cooldown`` when the
+    embedder exposes it), never a pre-existing one: a drain that starts inside
+    a cooldown sees ``reason="cooldown"`` and fails without clearing it.
+
+    ``on_success(offset, vectors)`` runs after every successful subrequest, so a
+    caller can commit those exact rows before attempting the remainder — a later
+    failure must never discard paid vectors (LS-4075 R2). ``offset`` is the
+    input index of the first vector in ``vectors``. Returns the vectors in
+    input order.
+    """
+    vectors: list[list[float]] = []
+    pending = list(texts)
+    offset = 0
+    while pending:
+        size = min(stats["batch"], len(pending))
+        try:
+            got = embedder.embed(pending[:size])
+        except embed_mod.EmbeddingError as exc:
+            if getattr(exc, "provider_code", None):
+                stats["provider_code"] = exc.provider_code
+            if getattr(exc, "provider_type", None):
+                stats["provider_type"] = exc.provider_type
+            if getattr(exc, "reason", None) != "rate_limited" or size <= 1:
+                raise
+            stats["batch"] = max(1, stats["batch"] // 2)
+            stats["rate_limit_retries"] += 1
+            clear = getattr(embedder, "clear_cooldown", None)
+            if clear is not None:
+                clear()
+            step = stats["rate_limit_retries"] - 1
+            time.sleep(_RATE_LIMIT_BACKOFF_SECONDS[
+                min(step, len(_RATE_LIMIT_BACKOFF_SECONDS) - 1)])
+            continue
+        vectors.extend(got)
+        if on_success is not None and got:
+            on_success(offset, got)
+        offset += len(got)
+        pending = pending[size:]
+    return vectors
+
+
 def embed_stale(idx: Index, repo: Path, embedder, *, batch: int = 128,
                 budget: int | None = None) -> dict:
     """Async embed pass (U13): fill the dense vectors that lag lexical (AE5).
@@ -565,79 +798,219 @@ def embed_stale(idx: Index, repo: Path, embedder, *, batch: int = 128,
     Embeds only chunks/docs that have no vector yet — idempotent, resumable. Chunk
     text comes from the index; doc surfaces are recomputed from the committed file
     via ``ingest.doc_surface`` (so commit_note-written pages get a doc lane too).
-    Holds the single-indexer lock (it mutates vectors).
+    Holds the shared dense-maintenance exclusion, then the single-indexer lock;
+    contention raises :class:`serialize.LockBusyError` before any provider call.
 
-    ``budget`` (U26): when set, embed at most ``budget`` stale chunks and a
-    bounded (``budget``-capped) share of the missing doc-surface vectors this
-    call, leaving the rest for the next call — this bounds first-read latency on
-    a converging read (KTD3). Because each lane only ever processes *missing*
-    items, capping a slice stays idempotent and resumable: re-running drains the
-    remainder, never re-embeds. ``None`` preserves the embed-all behavior (the
-    full analytical pass for salience/connections, and ``hypermnesic embed``)."""
-    lock = serialize.FileLock(idx.db_path.parent / "index.lock").acquire()
+    ``budget`` (U26/LS-4075): when set, embed at most ``budget`` stale chunks and
+    at most ``budget`` missing doc-surface vectors this call, leaving the rest for
+    the next call — the scheduled tick uses ``--batch 32 --budget 32``. Because
+    each lane only ever processes *missing* items, capping a slice stays
+    idempotent and resumable. ``None`` preserves the manual full-drain behavior
+    (and the analytical ``ensure_full_coverage`` pass).
+
+    Returns one honest report dict: ``status`` (complete/noop/budget_partial),
+    actual per-lane counters, the effective batch, retry count, both remaining
+    measurements, provider code/type (sanitized, reported-not-verified) and
+    ``account_state: unverified``. A caught failure re-raises with the same
+    counters attached as ``exc.progress`` so the CLI can report partial progress.
+    """
+    lock = serialize.dense_maintenance_lock(idx.db_path.parent).acquire()
     try:
-        return embed_stale_locked(idx, repo, embedder, batch=batch, budget=budget)
+        index_lock = serialize.FileLock(idx.db_path.parent / "index.lock").acquire()
+        try:
+            return embed_stale_locked(idx, repo, embedder, batch=batch, budget=budget)
+        finally:
+            index_lock.release()
     finally:
         lock.release()
+
+
+def _embed_progress(idx, n_chunks: int, n_docs: int, stats: dict,
+                    exc: Exception | None = None) -> dict:
+    """Actual counters for a failed/interrupted run; unknown measurements stay None."""
+    try:
+        stale_left = len(idx.stale_chunk_ids())
+    except Exception:
+        stale_left = None
+    try:
+        docs_stale_left = len(idx.paths_missing_doc_vector())
+    except Exception:
+        docs_stale_left = None
+    return {
+        "chunks_embedded": n_chunks,
+        "docs_embedded": n_docs,
+        "effective_batch": stats["batch"],
+        "rate_limit_retries": stats["rate_limit_retries"],
+        "stale_left": stale_left,
+        "docs_stale_left": docs_stale_left,
+        "provider_code": getattr(exc, "provider_code", None) or stats.get("provider_code"),
+        "provider_type": getattr(exc, "provider_type", None) or stats.get("provider_type"),
+        "account_state": "unverified",
+    }
 
 
 def embed_stale_locked(idx: Index, repo: Path, embedder, *, batch: int = 128,
                        budget: int | None = None,
                        exclude_paths: set[str] | None = None) -> dict:
     """Lock-free core of :func:`embed_stale` — the caller MUST already hold the
-    single-indexer lock (``converge`` holds it for the whole convergence pass, so
-    it cannot re-enter the public :func:`embed_stale`, whose own acquire would
-    self-conflict across descriptors). Budget semantics: see :func:`embed_stale`.
+    dense-maintenance exclusion and the single-indexer lock (``converge`` holds
+    both for its bounded pass, so it cannot re-enter the public
+    :func:`embed_stale`). Budget semantics: see :func:`embed_stale`.
     ``exclude_paths`` lets convergence keep authoring-host overlay rows lexical-only.
+
+    Each successful adaptive subrequest commits its exact rows immediately, so a
+    later failure keeps the paid vectors and the next tick resumes only what is
+    still missing.
     """
     config.assert_embedder_agrees(embedder)
     repo = Path(repo)
-    excluded = exclude_paths or set()
+    # Dense is a committed-content lane: only paths in the pinned projection are
+    # embedded, and text the authoring overlay wrote is never paid for (R1/U2).
+    head = _git_head(repo)
+    admitted = (ingest.admitted_paths_at(repo, head) if head
+                else ingest.enumerate_markdown(repo))
+    excluded = set(exclude_paths or ()) | idx.overlay_paths()
     stale = idx.stale_chunk_ids()
     if budget is not None:
         stale = stale[:budget]
+    stats: dict = {"batch": batch, "rate_limit_retries": 0}
     n_chunks = 0
-    for i in range(0, len(stale), batch):
-        ids = stale[i:i + batch]
-        rows = idx.conn.execute(
-            f"SELECT chunk_id, text, path FROM chunks WHERE chunk_id IN "
-            f"({','.join('?' * len(ids))})", ids).fetchall()
-        if excluded:
-            rows = [r for r in rows if r[2] not in excluded]
-        if not rows:
-            continue
-        vecs = embedder.embed([r[1] for r in rows])
-        for (cid, _text, _path), vec in zip(rows, vecs, strict=True):
-            idx.conn.execute(
-                "INSERT OR REPLACE INTO vec_chunks (chunk_id, embedding) VALUES (?, ?)",
-                (cid, sqlite_vec.serialize_float32(vec)))
-        idx.conn.commit()
-        n_chunks += len(rows)
-
-    doc_batch: list[tuple[str, str]] = []
     n_docs = 0
 
-    def _flush_docs():
-        nonlocal n_docs
-        if not doc_batch:
-            return
-        idx.add_docs(doc_batch, embedder.embed([s for _, s in doc_batch]))
-        n_docs += len(doc_batch)
-        doc_batch.clear()
+    try:
+        for i in range(0, len(stale), batch):
+            ids = stale[i:i + batch]
+            rows = idx.conn.execute(
+                f"SELECT chunk_id, text, path FROM chunks WHERE chunk_id IN "
+                f"({','.join('?' * len(ids))})", ids).fetchall()
+            rows = [r for r in rows if r[2] in admitted and r[2] not in excluded]
+            if not rows:
+                continue
 
-    missing_docs = idx.paths_missing_doc_vector()
-    if excluded:
-        missing_docs = [p for p in missing_docs if p not in excluded]
-    if budget is not None:
-        missing_docs = missing_docs[:budget]
-    for path in missing_docs:
-        surface = _doc_surface_for_projection(repo, path)
-        if surface:
-            doc_batch.append((path, surface))
-            if len(doc_batch) >= batch:
-                _flush_docs()
-    _flush_docs()
-    return {"chunks_embedded": n_chunks, "docs_embedded": n_docs}
+            def _commit_chunks(offset, vecs, rows=rows):
+                nonlocal n_chunks
+                for (cid, _text, _path), vec in zip(
+                        rows[offset:offset + len(vecs)], vecs, strict=True):
+                    idx.conn.execute(
+                        "INSERT OR REPLACE INTO vec_chunks (chunk_id, embedding) "
+                        "VALUES (?, ?)", (cid, sqlite_vec.serialize_float32(vec)))
+                idx.conn.commit()
+                n_chunks += len(vecs)
+
+            _embed_resilient(embedder, [r[1] for r in rows], stats,
+                             on_success=_commit_chunks)
+
+        missing_docs = [p for p in idx.paths_missing_doc_vector()
+                        if p in admitted and p not in excluded]
+        if budget is not None:
+            missing_docs = missing_docs[:budget]
+        docs: list[tuple[str, str]] = []
+        for path in missing_docs:
+            surface = _doc_surface_for_projection(repo, path, admitted)
+            if surface:
+                docs.append((path, surface))
+
+        def _commit_docs(offset, vecs):
+            nonlocal n_docs
+            idx.add_docs(docs[offset:offset + len(vecs)], vecs)
+            n_docs += len(vecs)
+
+        if docs:
+            _embed_resilient(embedder, [s for _, s in docs], stats,
+                             on_success=_commit_docs)
+    except Exception as exc:
+        # Attach real counters for every caught failure, not only EmbeddingError:
+        # a storage/report fault after a committed subrequest must never report 0.
+        try:
+            exc.progress = _embed_progress(
+                idx, n_chunks, n_docs, stats,
+                exc if isinstance(exc, embed_mod.EmbeddingError) else None)
+        except Exception:
+            pass
+        raise
+
+    stale_left = len(idx.stale_chunk_ids())
+    docs_stale_left = len(idx.paths_missing_doc_vector())
+    if stale_left == 0 and docs_stale_left == 0:
+        status = "noop" if n_chunks == 0 and n_docs == 0 else "complete"
+        reason = None
+    elif budget is not None:
+        status, reason = "budget_partial", "budget"
+    else:
+        status = "budget_partial"
+        reason = "excluded_paths" if excluded else "stale_remaining"
+    return {
+        "status": status,
+        "chunks_embedded": n_chunks,
+        "docs_embedded": n_docs,
+        "effective_batch": stats["batch"],
+        "rate_limit_retries": stats["rate_limit_retries"],
+        "stale_left": stale_left,
+        "docs_stale_left": docs_stale_left,
+        "reason": reason,
+        "provider_code": stats.get("provider_code"),
+        "provider_type": stats.get("provider_type"),
+        "account_state": "unverified",
+    }
+
+
+_EMBED_REPORT_STATUSES = frozenset(
+    {"complete", "noop", "budget_partial", "lock_busy", "failed"})
+
+
+def validate_embed_report(report: dict) -> list[str]:
+    """Return the contract violations of a would-be ``embed --json`` report.
+
+    The native CLI refuses to emit/return0 on an invalid report: an unvalidated
+    "success" object is a reporting failure, not a completion claim.
+    """
+    if not isinstance(report, dict):
+        return ["report is not a JSON object"]
+    errors: list[str] = []
+    status = report.get("status")
+    if status not in _EMBED_REPORT_STATUSES:
+        errors.append("status")
+    counters = {}
+    for key in ("chunks_embedded", "docs_embedded", "rate_limit_retries"):
+        value = report.get(key)
+        counters[key] = value
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            errors.append(key)
+    batch = report.get("effective_batch")
+    if not isinstance(batch, int) or isinstance(batch, bool) or batch < 1:
+        errors.append("effective_batch")
+    remaining = {}
+    for key in ("stale_left", "docs_stale_left"):
+        value = report.get(key)
+        remaining[key] = value
+        if value is not None and (
+                not isinstance(value, int) or isinstance(value, bool) or value < 0):
+            errors.append(key)
+    reason = report.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        errors.append("reason")
+    for key in ("provider_code", "provider_type"):
+        value = report.get(key)
+        if value is not None and embed_mod.sanitize_provider_scalar(value) is None:
+            errors.append(key)
+    if report.get("account_state") != "unverified":
+        errors.append("account_state")
+
+    left = (remaining.get("stale_left"), remaining.get("docs_stale_left"))
+    done = (counters.get("chunks_embedded"), counters.get("docs_embedded"))
+    if status in ("complete", "noop") and left != (0, 0):
+        errors.append("remaining")
+    if status == "complete" and done == (0, 0):
+        errors.append("counters")
+    if status == "noop" and done != (0, 0):
+        errors.append("counters")
+    if status == "budget_partial" and not any(isinstance(v, int) and v > 0 for v in left):
+        errors.append("remaining")
+    if status == "lock_busy" and done != (0, 0):
+        errors.append("counters")
+    if status == "failed" and not isinstance(reason, str):
+        errors.append("reason")
+    return errors
 
 
 def ensure_full_coverage(idx: Index, repo: Path, embedder) -> bool:
@@ -677,26 +1050,40 @@ def reindex_isolated(repo: Path, embedder, *, state_dir: Path | None = None) -> 
     live_state.mkdir(mode=0o700, parents=True, exist_ok=True)
     live_db = live_state / "index.db"
     head = _git_head(repo)
+    # Full lifetime admission: the whole build (not just its swap) excludes every
+    # other dense-fill/bulk entrypoint. Narrow writers keep using index.lock.
+    maintenance = serialize.dense_maintenance_lock(live_state).acquire()
+    try:
+        return _reindex_isolated_admitted(
+            repo, embedder, live_state=live_state, live_db=live_db, head=head)
+    finally:
+        maintenance.release()
 
+
+def _reindex_isolated_admitted(repo, embedder, *, live_state: Path,
+                               live_db: Path, head: str | None) -> dict:
     wt = None
     if head:
         wt = Path(tempfile.mkdtemp(prefix="hypermnesic-reindex-"))
         rc = subprocess.run(
             ["git", "-C", str(repo), "worktree", "add", "--detach", "--force", str(wt), head],
-            capture_output=True, text=True)
+            capture_output=True, text=True, env=_gitenv.clean_env())
         if rc.returncode != 0:
             shutil.rmtree(wt, ignore_errors=True)
             wt = None
     if wt is None:  # no git / worktree unsupported → in-place locked rebuild
-        build_index(repo, embedder, state_dir=live_state).close()
+        _build_index_locked(repo, embedder, state=live_state, db_path=live_db,
+                            rebuild=True).close()
         return {"status": "fallback-inplace", "to": head}
 
     build_state = live_state / ".reindex-build"
     try:
         shutil.rmtree(build_state, ignore_errors=True)
-        # build_index locks build_state/index.lock — NOT the live lock — so the
-        # long build phase never blocks live writers.
-        build_index(wt, embedder, state_dir=build_state).close()
+        # Build in the private state dir: it locks build_state/index.lock — NOT the
+        # live lock — so the long build phase never blocks live writers. The
+        # already-held maintenance exclusion is reused, never re-acquired.
+        _build_index_locked(wt, embedder, state=build_state,
+                            db_path=build_state / "index.db", rebuild=True).close()
         new_db = build_state / "index.db"
         lock = serialize.FileLock(live_state / "index.lock").acquire()  # brief swap lock
         try:
@@ -706,36 +1093,56 @@ def reindex_isolated(repo: Path, embedder, *, state_dir: Path | None = None) -> 
         return {"status": "reindexed", "to": head}
     finally:
         subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env=_gitenv.clean_env())
         shutil.rmtree(wt, ignore_errors=True)
         shutil.rmtree(build_state, ignore_errors=True)
 
 
-def apply_working_tree_overlay(idx: Index, repo: Path) -> list[str]:
-    """Authoring-host overlay (R16): index uncommitted/untracked markdown so
-    in-progress notes are findable before commit. Does NOT advance the checkpoint
-    — a replica indexing the same committed SHA never sees these edits.
+def overlay_admission(repo: Path) -> tuple[set[str], list[str]]:
+    """The admitted set and dirty subset the authoring overlay will project.
+
+    Resolved by the caller BEFORE the committed replay, so a failed enumeration is
+    reported while nothing has been pruned (docs/reference/cli.md).
     """
     repo = Path(repo)
-    out = subprocess.run(["git", "-C", str(repo), "-c", "core.quotepath=false",
-                          "status", "--porcelain"],
-                         capture_output=True, text=True, check=True).stdout
-    paths = set()
-    for line in out.splitlines():
-        p = line[3:]
-        if "->" in p:                       # rename: take the new path
-            p = p.split("->")[-1].strip()
-        p = p.strip().strip('"')
-        if _is_md(p):
-            paths.add(p)
-    for p in sorted(paths):
-        fp = repo / p
-        if fp.exists():
-            idx.upsert_lexical(p, ingest.chunks_for_text(
-                p, fp.read_text(encoding="utf-8", errors="replace")))
-        else:
+    admitted = ingest.enumerate_markdown(repo)
+    return admitted, sorted(p for p in ingest.dirty_paths(repo) if p in admitted)
+
+
+def apply_working_tree_overlay(idx: Index, repo: Path, *,
+                               admitted: set[str] | None = None,
+                               paths: list[str] | None = None) -> list[str]:
+    """Authoring-host overlay (R16): index staged/dirty markdown so in-progress
+    notes are findable before commit. Does NOT advance the checkpoint — a replica
+    indexing the same committed SHA never sees these edits, and an untracked
+    (never staged) draft is not projected at all (R1).
+
+    ``admitted``/``paths`` may be pre-resolved by :func:`overlay_admission`; a pass
+    that supplies both performs no enumeration of its own.
+    """
+    repo = Path(repo)
+    if admitted is None or paths is None:
+        resolved_admitted, resolved_paths = overlay_admission(repo)
+        admitted = resolved_admitted if admitted is None else admitted
+        paths = resolved_paths if paths is None else paths
+    for p in paths:
+        text = _disk_text(repo, p)
+        if text is not None:
+            idx.upsert_lexical(p, ingest.chunks_for_text(p, text))
+    # A dirty tracked edit reverted without a new commit must not keep stale
+    # draft text: restore the committed lexical content at unchanged HEAD.
+    head = _git_head(repo)
+    previous = idx.overlay_paths()
+    for p in sorted(previous - set(paths)):
+        text = (_committed_text(repo, head, p) if head and p in admitted
+                else _disk_text(repo, p) if p in admitted else None)
+        if text is None:
             idx.remove_path(p)
-    return sorted(paths)
+        else:
+            idx.upsert_lexical(p, ingest.chunks_for_text(p, text))
+    if previous != set(paths):
+        idx.set_overlay_paths(paths)
+    return paths
 
 
 def build_index(repo: Path, embedder, *, rebuild: bool = True,
@@ -749,6 +1156,10 @@ def build_index(repo: Path, embedder, *, rebuild: bool = True,
     ``.git/info/exclude``). Pass ``state_dir`` to keep the state entirely outside
     the indexed repo — used for the read-only gbrain-brain corpus so the
     canonical checkout is never written to in any way.
+
+    The whole build holds the shared dense-maintenance exclusion (non-blocking),
+    so a scheduled drain and a full build can never spend provider calls against
+    each other. Contention raises ``serialize.LockBusyError`` before any call.
     """
     config.assert_embedder_agrees(embedder)
     repo = Path(repo)
@@ -756,10 +1167,19 @@ def build_index(repo: Path, embedder, *, rebuild: bool = True,
     state = Path(state_dir) if external else state_dir_for(repo)
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(state, 0o700)
-    db_path = state / "index.db"
     if not external:
         ensure_ignored(repo)
+    maintenance = serialize.dense_maintenance_lock(state).acquire()
+    try:
+        return _build_index_locked(repo, embedder, state=state,
+                                   db_path=state / "index.db", rebuild=rebuild)
+    finally:
+        maintenance.release()
 
+
+def _build_index_locked(repo, embedder, *, state: Path, db_path: Path,
+                        rebuild: bool) -> Index:
+    """Admitted build core — the caller already holds the maintenance exclusion."""
     lock = serialize.FileLock(state / "index.lock").acquire()  # single indexer (KTD9)
     try:
         if rebuild and db_path.exists():   # destroy the old index only once locked
@@ -773,6 +1193,8 @@ def _build_locked(repo, embedder, db_path) -> Index:
     idx = Index(db_path)
     os.chmod(db_path, 0o600)
     idx.create_schema()
+    # One admission result for the whole pass: both lanes read the same set.
+    paths = ingest.enumerate_markdown(Path(repo))
 
     batch: list[ingest.Chunk] = []
 
@@ -783,7 +1205,7 @@ def _build_locked(repo, embedder, db_path) -> Index:
         idx.add_documents(batch, vectors)
         batch.clear()
 
-    for chunk in ingest.iter_chunks(repo):
+    for chunk in ingest.iter_chunks(repo, paths):
         batch.append(chunk)
         if len(batch) >= _BATCH:
             _flush()
@@ -799,7 +1221,7 @@ def _build_locked(repo, embedder, db_path) -> Index:
         idx.add_docs(doc_batch, vectors)
         doc_batch.clear()
 
-    for path, surface in ingest.iter_doc_surfaces(repo):
+    for path, surface in ingest.iter_doc_surfaces(repo, paths):
         doc_batch.append((path, surface))
         if len(doc_batch) >= _BATCH:
             _flush_docs()
