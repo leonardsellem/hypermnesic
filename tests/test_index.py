@@ -477,3 +477,13 @@ def test_index_skips_worktree_checkouts(make_corpus, fake_embedder):
     idx.close()
     assert "notes/n.md" in paths
     assert all(not path.startswith(".worktrees/") for path in paths)
+
+
+# --- LS-4451: the HEAD read must not inherit the caller's git environment ----
+
+def test_git_head_ignores_ambient_git_dir(make_corpus, make_linked_worktree, monkeypatch):
+    repo = make_corpus({"a.md": "# A\n\nalpha.\n"})
+    _wt, gitdir, head_a, head_b = make_linked_worktree(repo, {"b.md": "# B\n\nbeta.\n"})
+    assert head_b != head_a
+    monkeypatch.setenv("GIT_DIR", str(gitdir))
+    assert index._git_head(repo) == head_a

@@ -537,3 +537,18 @@ def test_setup_uses_tailscale_funnel_never_serve(tmp_path):
     assert cmd[:2] == ["tailscale", "funnel"]
     assert "serve" not in cmd
     assert "--set-path" in cmd and "/mcp" in cmd
+
+
+# --- LS-4451: the generated hook neutralises the caller's git environment ----
+
+def test_managed_block_neutralises_git_environment(make_corpus, monkeypatch):
+    repo = make_corpus({"a.md": "# A\n\nalpha.\n"})
+    monkeypatch.setattr(install, "_hypermnesic_exe", lambda: "/opt/hm/bin/hypermnesic")
+    block = install._managed_block(repo)
+    cmd = next(ln for ln in block.splitlines() if " converge " in ln)
+    assert cmd.startswith("env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE ")
+    assert cmd.endswith("|| true")
+    install.install_hooks(repo)
+    install.install_hooks(repo)
+    hook = (repo / ".git" / "hooks" / "post-merge").read_text()
+    assert hook.count(install._MANAGED_BEGIN) == 1

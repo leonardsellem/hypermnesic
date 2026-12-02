@@ -17,6 +17,8 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from hypermnesic import _gitenv
+
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n.*?\n---\s*\n", re.DOTALL)
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*)$")
 
@@ -92,7 +94,10 @@ def _safe_rel(path: str) -> bool:
 
 def _run(args: list[str], *, input: bytes | None = None) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(args, input=input, capture_output=True)
+        # LS-4451: a hook's inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE would
+        # point these reads (ls-files, init/check-ignore) at the calling worktree.
+        return subprocess.run(args, input=input, capture_output=True,
+                              env=_gitenv.clean_env())
     except OSError as exc:                     # git missing/unrunnable
         raise AdmissionError(f"cannot run {args[0]}: {exc}") from exc
 

@@ -366,3 +366,15 @@ def test_doctor_human_output_is_actionable(make_corpus, fake_embedder, monkeypat
     assert "what this means" in out
     assert "next:" in out
     assert "traceback" not in out
+
+
+# --- LS-4451: freshness compares against the target repo's HEAD ---------------
+
+def test_index_fresh_ignores_ambient_git_dir(make_corpus, make_linked_worktree,
+                                             fake_embedder, monkeypatch):
+    repo = make_corpus({"a.md": "# A\n\nalpha.\n"})
+    index.build_index(repo, fake_embedder).close()
+    _wt, gitdir, head_a, head_b = make_linked_worktree(repo, {"b.md": "# B\n\nbeta.\n"})
+    assert head_b != head_a
+    monkeypatch.setenv("GIT_DIR", str(gitdir))
+    assert doctor._index_fresh(repo, index.state_dir_for(repo) / "index.db") is True

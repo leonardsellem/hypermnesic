@@ -84,3 +84,33 @@ def make_corpus(tmp_path):
         return repo
 
     return _make
+
+
+@pytest.fixture
+def make_linked_worktree(tmp_path):
+    """A second commit on branch ``lane`` plus a linked worktree checked out on it.
+
+    Returns ``(worktree, gitdir, head_a, head_b)``: ``head_a`` is ``main`` (the
+    canonical HEAD), ``head_b`` the lane commit. ``gitdir`` is the worktree's
+    private gitdir — the value git exports as ``GIT_DIR`` inside a hook run from
+    that worktree.
+    """
+
+    def _make(repo: Path, lane_files: dict[str, str]) -> tuple[Path, Path, str, str]:
+        head_a = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                                check=True, capture_output=True, text=True).stdout.strip()
+        _git(repo, "checkout", "-q", "-b", "lane")
+        for rel, body in lane_files.items():
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "lane")
+        head_b = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                                check=True, capture_output=True, text=True).stdout.strip()
+        _git(repo, "checkout", "-q", "main")
+        wt = tmp_path / "wt"
+        _git(repo, "worktree", "add", "-q", "--detach", str(wt), "lane")
+        return wt, repo / ".git" / "worktrees" / "wt", head_a, head_b
+
+    return _make

@@ -466,3 +466,21 @@ def test_scheduled_and_convergence_payloads_capped_at_32(make_corpus, fake_embed
     assert sizes and max(sizes) <= 32               # pre-query fill stays at the 32 cap
     assert res.chunks_embedded <= 32 and res.docs_embedded <= 32
     idx.close()
+
+
+# --- LS-4451: a hook run from a linked worktree must not move the checkpoint --
+
+def test_converge_ignores_ambient_git_dir_from_linked_worktree(
+        make_corpus, make_linked_worktree, fake_embedder, monkeypatch):
+    repo = make_corpus({"a.md": "# A\n\nalpha.\n"})
+    idx = ix.build_index(repo, fake_embedder)
+    try:
+        _wt, gitdir, head_a, head_b = make_linked_worktree(repo, {"b.md": "# B\n\nbeta.\n"})
+        assert head_b != head_a                      # control: the lane really diverged
+        monkeypatch.setenv("GIT_DIR", str(gitdir))
+        res = converge.converge(repo, idx, fake_embedder, debounce_seconds=0)
+        assert res.head == head_a
+        assert res.checkpoint_advanced is False
+        assert idx.get_checkpoint() == head_a
+    finally:
+        idx.close()

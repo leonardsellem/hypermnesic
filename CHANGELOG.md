@@ -113,6 +113,21 @@ its own changelog and version.
   page. `.worktrees` joins the skip dirs (`.git`, `.hypermnesic`, `node_modules`,
   `__pycache__`, `.obsidian`); a reindex drops the copies already recorded.
 
+## [0.3.1] - 2026-12-02
+
+### Fixed
+- **A merge inside a linked worktree no longer advances the canonical index
+  checkpoint (LS-4451).** Git exports `GIT_DIR` (the worktree's gitdir) to hooks
+  run from that worktree; every `git -C <repo>` in `index`, `ingest` and `doctor`
+  inherited it and read the WORKTREE's HEAD and index, so `converge` wrote a lane
+  commit as `meta.checkpoint_sha` of the canonical index and the strict freshness
+  sensor then reported `VAULT_RECALL_GRAPH_INVALID` for every tick until the next
+  canonical convergence. Every git spawn now runs with `GIT_DIR`, `GIT_WORK_TREE`
+  and `GIT_INDEX_FILE` stripped (`_gitenv.clean_env`), `doctor` reuses
+  `index._git_head` instead of its own copy, and the generated `post-merge` block
+  is prefixed with `env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE` so an older
+  wheel is covered too. Checkpoint and freshness sensor semantics are unchanged.
+
 ## [0.3.0] - 2026-09-23
 
 > A 0.2.2 release was prepared on 2026-08-17 but never tagged or published;
