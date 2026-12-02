@@ -64,7 +64,12 @@ def _managed_block(repo: Path) -> str:
     exe = _hypermnesic_exe()
     # shlex.quote both fields so a repo path (or resolved exe path) containing shell
     # metacharacters cannot break out of the hook command and run on every `git pull`.
-    cmd = f"{shlex.quote(exe)} converge {shlex.quote(str(repo))} >/dev/null 2>&1 || true"
+    # LS-4451: git exports GIT_DIR (the worktree's gitdir) to a hook run from a linked
+    # worktree; inheriting it makes converge read that worktree's HEAD and advance the
+    # canonical checkpoint to a commit nobody indexed. `env -u` covers a wheel too old
+    # to neutralise it in-process.
+    cmd = (f"env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE "
+           f"{shlex.quote(exe)} converge {shlex.quote(str(repo))} >/dev/null 2>&1 || true")
     return "\n".join([
         _MANAGED_BEGIN,
         "# hypermnesic U33: pre-warm the index after a pull. Lazy read-time convergence",

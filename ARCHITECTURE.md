@@ -140,6 +140,14 @@ coalesces bursts. This is the correctness guarantee that lets the index stay a p
 projection while reads remain fresh — a just-committed or edited note is recall-able on
 the next read with no manual reindex.
 
+`HEAD` here is always the **target repo's** HEAD: every git spawn in `index`, `ingest`
+and `doctor` runs with `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` stripped
+(`_gitenv.clean_env`), and the generated `post-merge` block prefixes `env -u` for the same
+three. Git exports `GIT_DIR` (the worktree's gitdir) to hooks run from a linked worktree;
+inheriting it made a lane merge advance the canonical checkpoint to a lane commit the
+canonical index never indexed. A checkpoint therefore always belongs to the clone the
+convergence targets, never to the clone that triggered it.
+
 Bulk dense work is serialized by one non-blocking **dense-maintenance exclusion**
 (`.hypermnesic/dense-maintenance.lock`): the full lifetime of an isolated rebuild, direct
 `build_index`, CLI `index`/`init`/`reindex`, the scheduled/CLI drain, and `catch_up`

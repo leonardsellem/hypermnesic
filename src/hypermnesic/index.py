@@ -22,7 +22,7 @@ from pathlib import Path
 
 import sqlite_vec
 
-from hypermnesic import config, ingest, serialize
+from hypermnesic import _gitenv, config, ingest, serialize
 from hypermnesic import embed as embed_mod
 
 STATE_DIRNAME = ".hypermnesic"
@@ -49,7 +49,7 @@ def _git_head(repo: Path) -> str | None:
     try:
         out = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "HEAD"],
-            capture_output=True, text=True, check=True,
+            capture_output=True, text=True, check=True, env=_gitenv.clean_env(),
         ).stdout.strip()
         return out or None
     except (FileNotFoundError, subprocess.CalledProcessError):
@@ -504,7 +504,7 @@ def _changed_md_since(repo: Path, old: str, new: str) -> list[tuple[str, str]]:
         # octal-escaped+quoted, so _is_md matches them and they are not silently dropped.
         ["git", "-C", str(repo), "-c", "core.quotepath=false",
          "diff", "--name-status", f"{old}..{new}"],
-        capture_output=True, text=True, check=True).stdout
+        capture_output=True, text=True, check=True, env=_gitenv.clean_env()).stdout
     changes: list[tuple[str, str]] = []
     for line in out.splitlines():
         parts = line.split("\t")
@@ -603,7 +603,7 @@ def changes_since_checkpoint(idx: Index, repo: Path):
         return (head, cp, True, None)
     have_cp = bool(cp) and subprocess.run(
         ["git", "-C", str(repo), "cat-file", "-t", cp or ""],
-        capture_output=True, text=True).stdout.strip() == "commit"
+        capture_output=True, text=True, env=_gitenv.clean_env()).stdout.strip() == "commit"
     changes = (_changed_md_since(repo, cp, head) if have_cp
                else [("A", p) for p in _md_files_at(repo, head)])
     return (head, cp, have_cp, changes)
@@ -626,7 +626,8 @@ def replay_changes(idx: Index, repo: Path, head: str | None, cp: str | None,
 
 def _committed_text(repo: Path, head: str, path: str) -> str | None:
     shown = subprocess.run(["git", "-C", str(repo), "-c", "core.quotepath=false",
-                            "show", f"{head}:{path}"], capture_output=True, text=True)
+                            "show", f"{head}:{path}"], capture_output=True, text=True,
+                           env=_gitenv.clean_env())
     return shown.stdout if shown.returncode == 0 else None
 
 
@@ -726,7 +727,8 @@ def _doc_surface_for_projection(repo: Path, path: str,
     head = _git_head(repo)
     if head:
         shown = subprocess.run(["git", "-C", str(repo), "-c", "core.quotepath=false",
-                                "show", f"{head}:{path}"], capture_output=True, text=True)
+                                "show", f"{head}:{path}"], capture_output=True, text=True,
+                               env=_gitenv.clean_env())
         if shown.returncode != 0:
             return None
         raw = shown.stdout
@@ -1065,7 +1067,7 @@ def _reindex_isolated_admitted(repo, embedder, *, live_state: Path,
         wt = Path(tempfile.mkdtemp(prefix="hypermnesic-reindex-"))
         rc = subprocess.run(
             ["git", "-C", str(repo), "worktree", "add", "--detach", "--force", str(wt), head],
-            capture_output=True, text=True)
+            capture_output=True, text=True, env=_gitenv.clean_env())
         if rc.returncode != 0:
             shutil.rmtree(wt, ignore_errors=True)
             wt = None
@@ -1091,7 +1093,7 @@ def _reindex_isolated_admitted(repo, embedder, *, live_state: Path,
         return {"status": "reindexed", "to": head}
     finally:
         subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env=_gitenv.clean_env())
         shutil.rmtree(wt, ignore_errors=True)
         shutil.rmtree(build_state, ignore_errors=True)
 

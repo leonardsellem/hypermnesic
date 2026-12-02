@@ -608,3 +608,16 @@ def test_g4_canonical_clause_is_no_regression():
         "q", (page,), base, [filler] * 3)[0]
     assert "regressed #13 -> #20" in driver._replay_errors(
         "q", (page,), [filler] * 12 + [{"path": page}], base)[0]
+
+
+# --- LS-4451: admission reads the target repo, not the caller's git index ----
+
+def test_admitted_paths_ignores_ambient_git_dir(make_corpus, make_linked_worktree,
+                                                monkeypatch):
+    repo = make_corpus({"a.md": "# A\n\nalpha.\n", "b.md": "# B\n\nbeta.\n"})
+    _wt, gitdir, head_a, head_b = make_linked_worktree(repo, {"lane.md": "# Lane\n\nlane.\n"})
+    assert head_b != head_a
+    monkeypatch.setenv("GIT_DIR", str(gitdir))       # the measured hook environment
+    admitted = ingest.admitted_paths(repo)
+    assert admitted == {"a.md", "b.md"}
+    assert "lane.md" not in admitted
