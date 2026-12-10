@@ -18,7 +18,7 @@ Engine tunables live in [`src/hypermnesic/config.py`](../../src/hypermnesic/conf
 | `HYPERMNESIC_CLOUD_APPROVAL_TOKEN` | `serve-cloud` / `setup` | for the public lane | The operator approval token that gates every public connection. Read from the environment **only** (never a CLI flag, so it can't leak via the process table / logs). Enforced minimum length. |
 | `HYPERMNESIC_DEFAULT_CLIENT_SCOPES` | `serve-cloud` / `setup` | optional | Comma- or space-separated OAuth scopes requested by default when a dynamically registered client omits `scope`. Default is `read`; set `read,write` when new connector approvals should request both read access and `commit_note` write access. The consent page still requires the operator approval token and write guards still apply. |
 | `HYPERMNESIC_TOKEN_TTL_SECONDS` | `serve-cloud` / `setup` | optional | Cloud-lane access-token lifetime in seconds. Default is `172800` (48h) so overnight idle does not 401. Refresh stays 30 days. An explicit `--token-ttl` wins over this env var. Code TTL (300s) and pending TTL are unchanged. |
-| `HYPERMNESIC_SPEND_ENVELOPE` | embeddings (CLI + both servers) | optional | Absolute path to an **existing** spend-envelope state file. Unset → unchanged behavior. Set (even to an empty value) → the guard is armed: every physical embeddings request must durably reserve its pessimistic cost bound before any provider I/O, and the state's `model`/`expires_at`/`limit_micro_usd` bound the spend. A set-but-empty or relative value is refused, never treated as a disable. The SDK's own retries are disabled while it is set. See [Spend envelope](#spend-envelope-optional-hard-ceiling-on-embeddings). |
+| `HYPERMNESIC_SPEND_ENVELOPE` | embeddings (CLI + both servers) | optional | Absolute path to an **existing** spend-envelope state file. Resolved from the process environment first, else from the same `.env` the API key is read from (`<repo>/.env` for repo-addressed calls, else the cwd `.env`). Absent everywhere → unchanged behavior. Present anywhere (even as an empty value) → the guard is armed: every physical embeddings request must durably reserve its pessimistic cost bound before any provider I/O, and the state's `model`/`expires_at`/`limit_micro_usd` bound the spend. A set-but-empty or relative value is refused, never treated as a disable. The SDK's own retries are disabled while it is set. See [Spend envelope](#spend-envelope-optional-hard-ceiling-on-embeddings). |
 
 Repo-addressed commands and servers resolve the OpenAI key in this order:
 
@@ -50,9 +50,13 @@ so operators can distinguish provider pressure from index corruption.
 
 ## Spend envelope (optional hard ceiling on embeddings)
 
-`HYPERMNESIC_SPEND_ENVELOPE` points at an **already existing, absolute** JSON file. When the
-variable is **absent** — the default — nothing changes: no lock, no file, SDK retries untouched.
-When it is **present** (an empty value included), the guard is armed: every physical embeddings
+`HYPERMNESIC_SPEND_ENVELOPE` points at an **already existing, absolute** JSON file. It resolves
+from the process environment first; when the variable is absent there, it is read from the same
+`.env` the API key lookup reads (`<repo>/.env` when a repo is given, else the cwd `.env`), so one
+`.env` line arms every caller for that vault, including processes started with no envelope
+variable. When it is **absent everywhere** — the default — nothing changes: no lock, no file, SDK
+retries untouched. When it is **present anywhere** (an empty value included, in either source),
+the guard is armed: every physical embeddings
 request (CLI, `serve`, the cloud lane, convergence-driven reads, the scheduled/manual drain and
 the startup smoke check) must first append a durable **reservation** to that file, under one
 adjacent `<state>.lock` that spans read → validate → append → atomic fsync'd write. Independent

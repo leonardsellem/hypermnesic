@@ -104,10 +104,10 @@ class OpenAIEmbedder:
             key = self._api_key or config.get_api_key(repo=self.repo)
             # A guarded install disables the SDK's own retries: a hidden retry would
             # reach the provider without its own durable reservation.
-            self._client_guarded = _spend_envelope.enabled()
+            self._client_guarded = _spend_envelope.enabled(self.repo)
             self._client = (OpenAI(api_key=key, max_retries=0)
                             if self._client_guarded else OpenAI(api_key=key))
-        elif self._client_guarded is False and _spend_envelope.enabled():
+        elif self._client_guarded is False and _spend_envelope.enabled(self.repo):
             # A client we built unguarded cannot serve a guarded call: its hidden SDK
             # retries would spend outside the reservation. Rebuild from one decision
             # point. (An injected client, ``_client_guarded`` None, is left alone.)
@@ -128,10 +128,10 @@ class OpenAIEmbedder:
                 f"retry after {remaining:.0f}s",
                 reason="cooldown",
             )
-        guarded = _spend_envelope.enabled()
+        guarded = _spend_envelope.enabled(self.repo)
         if guarded:
             try:
-                _spend_envelope.reserve(self.model, texts)
+                _spend_envelope.reserve(self.model, texts, self.repo)
             except _spend_envelope.SpendEnvelopeRefused as exc:
                 raise EmbeddingError(
                     f"embedding refused by the spend envelope ({exc.reason}); "

@@ -113,6 +113,16 @@ its own changelog and version.
   page. `.worktrees` joins the skip dirs (`.git`, `.hypermnesic`, `node_modules`,
   `__pycache__`, `.obsidian`); a reindex drops the copies already recorded.
 
+## [0.3.2] - 2026-12-10
+
+### Added
+- **Spend envelope resolves from the repo `.env` (LS-4554, 2026-12-10).**
+  `HYPERMNESIC_SPEND_ENVELOPE` now resolves from the process environment first, else from the
+  same `.env` the API key lookup reads (`<repo>/.env` when a repo is given, else the cwd
+  `.env`), so a caller started with no envelope variable still reserves against the one
+  envelope. A present-but-blank `.env` line is armed and refuses, exactly like a blank
+  process variable. Absent everywhere, behavior is unchanged.
+
 ## [0.3.1] - 2026-12-02
 
 ### Fixed
