@@ -1,8 +1,10 @@
 """Optional, fail-closed spend envelope on the one embedding provider seam.
 
-Set ``HYPERMNESIC_SPEND_ENVELOPE`` to an **existing absolute** JSON state file to
-put a hard, non-renewing ceiling on every physical embeddings request. Unset, the
-engine behaves exactly as before: no lock, no file, SDK retries unchanged.
+Set ``HYPERMNESIC_SPEND_ENVELOPE`` (process env, or the repo ``.env`` the API
+key is read from when the variable is absent) to an **existing absolute** JSON
+state file to put a hard, non-renewing ceiling on every physical embeddings
+request. Absent everywhere, the engine behaves exactly as before: no lock, no
+file, SDK retries unchanged.
 
 While it is set, :meth:`embed.OpenAIEmbedder.embed` reserves the pessimistic cost
 bound of the request **before any SDK I/O**, under one adjacent persistent
@@ -63,36 +65,57 @@ class SpendEnvelopeRefused(RuntimeError):
         self.reason = reason
 
 
-def path() -> Path | None:
+def _resolve(repo=None) -> str | None:
+    """The configured value, or ``None`` only when it is absent everywhere.
+
+    Process env first; otherwise the same ``.env`` the key lookup reads
+    (``<repo>/.env`` when a repo is given, else ``config._DOTENV_PATHS``).
+    A present-but-blank value is returned as ``""`` (armed and unusable);
+    an unreadable ``.env`` counts the same, never a silent disable.
+    """
+    if ENV_VAR in os.environ:
+        return os.environ[ENV_VAR]
+    paths = [Path(repo) / ".env"] if repo is not None else config._DOTENV_PATHS
+    for dotenv in paths:
+        value, error = config._read_dotenv_value_from(Path(dotenv), ENV_VAR)
+        if value is not None:
+            return value
+        if error == "unreadable":
+            return ""
+    return None
+
+
+def path(repo=None) -> Path | None:
     """The configured state path, or ``None`` only when the variable is ABSENT.
 
     A set-but-blank value is *armed and unusable*, never a silent disable — a unit
     line, compose entry or env-file placeholder renders exactly that shape.
     """
-    raw = os.environ.get(ENV_VAR)
+    raw = _resolve(repo)
     if raw is None:
         return None
     return Path(raw.strip())
 
 
-def enabled() -> bool:
-    """The guard is armed whenever the variable is present (an empty value included)."""
-    return ENV_VAR in os.environ
+def enabled(repo=None) -> bool:
+    """The guard is armed whenever the variable is resolved anywhere (blank included)."""
+    return _resolve(repo) is not None
 
 
-def reserve(model: str, texts: list[str]) -> None:
+def reserve(model: str, texts: list[str], repo=None) -> None:
     """Durably reserve one physical request, or refuse before any provider call.
 
     No-op only when the variable is absent. The lock, the read, the cumulative-total
     check, the append and the fsynced atomic write all happen under one lock, so
     independent processes cannot oversubscribe the same ceiling.
     """
-    state_path = path()
-    if state_path is None:
+    raw = _resolve(repo)
+    if raw is None:
         return
-    if not os.environ.get(ENV_VAR, "").strip():
+    if not raw.strip():
         raise SpendEnvelopeRefused(
             "spend_envelope_invalid_path", f"{ENV_VAR} is set but empty")
+    state_path = Path(raw.strip())
     if not state_path.is_absolute():
         raise SpendEnvelopeRefused(
             "spend_envelope_invalid_path", f"{ENV_VAR} must be an absolute path")

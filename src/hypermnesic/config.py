@@ -87,18 +87,28 @@ class ApiKeyStatus:
     error: str | None = None
 
 
-def _read_dotenv_key_from(path: Path) -> tuple[str | None, str | None]:
+def _read_dotenv_value_from(path: Path, name: str) -> tuple[str | None, str | None]:
+    """Value of ``name`` in a .env file: ``None`` when the line is absent.
+
+    A present-but-blank line returns ``""`` — callers decide whether blank is
+    armed (the spend envelope) or no value (the API key).
+    """
     try:
         text = Path(path).read_text(encoding="utf-8")
     except FileNotFoundError:
         return None, None
     except OSError:
         return None, "unreadable"
+    prefix = f"{name}="
     for line in text.splitlines():
         line = line.strip()
-        if line.startswith("OPENAI_API_KEY="):
+        if line.startswith(prefix):
             return line.split("=", 1)[1].strip().strip('"').strip("'"), None
     return None, None
+
+
+def _read_dotenv_key_from(path: Path) -> tuple[str | None, str | None]:
+    return _read_dotenv_value_from(path, "OPENAI_API_KEY")
 
 
 def _read_dotenv_key() -> str | None:

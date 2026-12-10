@@ -523,3 +523,97 @@ def test_convergence_degrades_with_the_envelope_reason(sdk, envelope, make_corpu
     assert result.degraded_reason == "spend_envelope_exhausted"
     assert sdk.calls == []
     assert result.replayed >= 1                            # lexical catch-up still happened
+
+
+# --- LS-4554: the envelope resolves from the key's .env when the variable is absent ---
+
+def _repo_dotenv_envelope(tmp_path, monkeypatch, envelope, *, expires_in=3600, line=True):
+    """A repo dir whose .env names `envelope` (written valid); env var absent."""
+    monkeypatch.delenv(env_mod.ENV_VAR, raising=False)
+    monkeypatch.setattr(config, "_DOTENV_PATHS", [tmp_path / "absent.env"])
+    envelope.write(expires_in=expires_in)
+    repo = tmp_path / "repo"
+    repo.mkdir(exist_ok=True)
+    if line:
+        (repo / ".env").write_text(
+            f"{env_mod.ENV_VAR}={envelope.path}\nOPENAI_API_KEY={KEY}\n", encoding="utf-8")
+    return repo
+
+
+def test_repo_dotenv_arms_the_envelope_when_the_variable_is_absent(
+        sdk, tmp_path, monkeypatch):
+    envelope = Envelope(tmp_path, monkeypatch, enable=False)
+    repo = _repo_dotenv_envelope(tmp_path, monkeypatch, envelope)
+    emb = embed_mod.OpenAIEmbedder(api_key=KEY, cooldown_seconds=0, repo=repo)
+    assert len(emb.embed(["hello"])) == 1
+    assert len(sdk.calls) == 1
+    assert len(envelope.rows()) == 1
+    assert sdk.init_kwargs[0]["max_retries"] == 0         # guarded via .env too
+
+
+def test_process_variable_wins_over_repo_dotenv(sdk, tmp_path, monkeypatch):
+    env_envelope = Envelope(tmp_path, monkeypatch, enable=False)
+    repo = _repo_dotenv_envelope(tmp_path, monkeypatch, env_envelope)
+    other = tmp_path / "other" / "state.json"
+    other.parent.mkdir()
+    other.write_text(env_envelope.path.read_text(encoding="utf-8"), encoding="utf-8")
+    other.chmod(0o600)
+    (repo / ".env").write_text(
+        f"{env_mod.ENV_VAR}={other}\nOPENAI_API_KEY={KEY}\n", encoding="utf-8")
+    before = other.read_bytes()
+    monkeypatch.setenv(env_mod.ENV_VAR, str(env_envelope.path))
+    emb = embed_mod.OpenAIEmbedder(api_key=KEY, cooldown_seconds=0, repo=repo)
+    assert len(emb.embed(["hello"])) == 1
+    assert len(env_envelope.rows()) == 1                  # the row lands in the env file
+    assert other.read_bytes() == before                   # the .env file stays unchanged
+
+
+def test_blank_repo_dotenv_line_is_armed_and_refuses(sdk, tmp_path, monkeypatch):
+    envelope = Envelope(tmp_path, monkeypatch, enable=False)
+    repo = _repo_dotenv_envelope(tmp_path, monkeypatch, envelope)
+    (repo / ".env").write_text(f"{env_mod.ENV_VAR}=\nOPENAI_API_KEY={KEY}\n", encoding="utf-8")
+    emb = embed_mod.OpenAIEmbedder(api_key=KEY, cooldown_seconds=0, repo=repo)
+    with pytest.raises(embed_mod.EmbeddingError) as refused:
+        emb.embed(["hello"])
+    assert _refusal(refused) == "spend_envelope_invalid_path"
+    assert sdk.calls == []
+
+
+def test_expired_envelope_from_repo_dotenv_refuses_before_any_sdk_call(
+        sdk, tmp_path, monkeypatch):
+    envelope = Envelope(tmp_path, monkeypatch, enable=False)
+    repo = _repo_dotenv_envelope(tmp_path, monkeypatch, envelope, expires_in=-1)
+    emb = embed_mod.OpenAIEmbedder(api_key=KEY, cooldown_seconds=0, repo=repo)
+    with pytest.raises(embed_mod.EmbeddingError) as refused:
+        emb.embed(["hello"])
+    assert _refusal(refused) == "spend_envelope_expired"
+    assert sdk.calls == []
+
+
+def test_repo_dotenv_without_the_line_keeps_generic_behavior(sdk, tmp_path, monkeypatch):
+    envelope = Envelope(tmp_path, monkeypatch, enable=False)
+    repo = _repo_dotenv_envelope(tmp_path, monkeypatch, envelope, line=False)
+    emb = embed_mod.OpenAIEmbedder(api_key=KEY, cooldown_seconds=0, repo=repo)
+    assert len(emb.embed(["hello"])) == 1
+    assert len(sdk.calls) == 1                            # SDK called, as today
+    assert envelope.rows() == []                          # no row, no state created
+
+
+def test_cli_retrieve_without_the_variable_reserves_via_repo_dotenv(
+        sdk, tmp_path, monkeypatch, make_corpus, fake_embedder, capsys):
+    envelope = Envelope(tmp_path, monkeypatch, enable=False)
+    monkeypatch.delenv(env_mod.ENV_VAR, raising=False)
+    monkeypatch.setattr(config, "_DOTENV_PATHS", [tmp_path / "absent.env"])
+    monkeypatch.setenv("OPENAI_API_KEY", KEY)
+    repo = make_corpus({"note.md": "# Note\n\nsome text to embed by meaning.\n"})
+    _build_stale_index(repo, fake_embedder)
+    envelope.write()
+    (repo / ".env").write_text(
+        f"{env_mod.ENV_VAR}={envelope.path}\n", encoding="utf-8")
+
+    rc = cli.main(["retrieve", str(repo), "embed by meaning", "--now", "--json"])
+    report = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert report["degraded_lexical_only"] is False
+    assert len(envelope.rows()) >= 1
+    assert len(sdk.calls) >= 1
