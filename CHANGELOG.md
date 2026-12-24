@@ -113,6 +113,17 @@ its own changelog and version.
   page. `.worktrees` joins the skip dirs (`.git`, `.hypermnesic`, `node_modules`,
   `__pycache__`, `.obsidian`); a reindex drops the copies already recorded.
 
+## [0.3.3] - 2026-12-24
+
+### Fixed
+- **`converge` replays the whole delta at landing time (LS-4758, 2026-12-24).**
+  `hypermnesic converge <repo>` is the landing-time catch-up, not a read path, so it no
+  longer inherits the read-triggered 200-file inline guard (`CONVERGE_MAX_DELTA_FILES`):
+  it replays however large the `checkpoint..HEAD` Markdown delta is in one lexical pass,
+  while the dense fill stays bounded (`CONVERGE_EMBED_BUDGET`). Reads keep the guard.
+  The managed post-merge hook now runs `converge <repo> --now`, so a large landing
+  catches the index up to `HEAD` without a paid full reindex.
+
 ## [0.3.2] - 2026-12-10
 
 ### Added

@@ -547,7 +547,7 @@ def test_managed_block_neutralises_git_environment(make_corpus, monkeypatch):
     block = install._managed_block(repo)
     cmd = next(ln for ln in block.splitlines() if " converge " in ln)
     assert cmd.startswith("env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE ")
-    assert cmd.endswith("|| true")
+    assert cmd.endswith("--now >/dev/null 2>&1 || true")
     install.install_hooks(repo)
     install.install_hooks(repo)
     hook = (repo / ".git" / "hooks" / "post-merge").read_text()

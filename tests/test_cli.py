@@ -433,6 +433,51 @@ def test_converge_now_forces_pass_within_debounce(make_corpus, fake_embedder,
     idx.close()
 
 
+def test_converge_command_replays_delta_beyond_read_cap(make_corpus, fake_embedder,
+                                                        monkeypatch, tmp_path, capsys):
+    # LS-4758: `converge` is the landing-time catch-up, not a read — it must replay
+    # the whole committed delta even when it exceeds the read-triggered cap. A read
+    # (retrieve) still refuses the oversized delta inline.
+    _neutralize_key(monkeypatch, tmp_path)
+    monkeypatch.setattr(config, "CONVERGE_MAX_DELTA_FILES", 2)     # small cap → trip oversized
+    repo = make_corpus({"a.md": "# A\n\nalpha.\n"})
+    index.build_index(repo, fake_embedder).close()
+    idx = index.Index(index.state_dir_for(repo) / "index.db")
+    cp_before = idx.get_checkpoint()
+    idx.close()
+    for i in range(3):                                             # 3 > 2 → oversized delta
+        _commit(repo, f"big{i}.md", f"# Big{i}\n\nbody {i}.\n", f"big {i}")
+
+    # (a) a read still refuses the oversized delta inline
+    assert cli.main(["retrieve", str(repo), "alpha", "--now", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["manual_reindex_recommended"] is True
+    idx = index.Index(index.state_dir_for(repo) / "index.db")
+    assert idx.get_checkpoint() == cp_before
+    assert "big0.md" not in idx.all_paths()
+    idx.close()
+
+    # (b) `converge` replays the whole delta lexically in one pass
+    assert cli.main(["converge", str(repo), "--now", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "converged"
+    assert out["checkpoint_advanced"] is True
+    assert out["manual_reindex_recommended"] is False
+    assert out["replayed"] == 3
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                          check=True, capture_output=True, text=True).stdout.strip()
+    idx = index.Index(index.state_dir_for(repo) / "index.db")
+    assert idx.get_checkpoint() == head
+    for i in range(3):
+        assert f"big{i}.md" in idx.all_paths()
+    idx.close()
+
+    # (c) a read is now served current — no manual-reindex signal
+    cli.main(["retrieve", str(repo), "alpha", "--now", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["manual_reindex_recommended"] is False
+
+
 # --- U4: list-folders CLI parity ---------------------------------------------
 
 def test_list_folders_cli_json_shape_matches_mcp(make_corpus, fake_embedder,
