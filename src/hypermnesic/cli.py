@@ -503,10 +503,11 @@ def _cmd_daily_review(args) -> int:
 
 def _cmd_converge(args) -> int:
     """Pre-warm: catch the index up to HEAD + reconcile + a bounded dense fill (U27).
-    The post-merge hook's entrypoint; also a manual warm. Reconciliation runs at an
-    unchanged HEAD too (a .gitignore/overlay change needs no Markdown diff). Lazy
-    read-time convergence is the correctness guarantee — this never fails a pull
-    (no index → clean no-op)."""
+    The post-merge hook's entrypoint; also a manual warm. Unlike a read, this is not
+    read-triggered convergence: it replays the whole committed delta however large
+    (the 200-file cap guards reads only). Reconciliation runs at an unchanged HEAD too
+    (a .gitignore/overlay change needs no Markdown diff). Lazy read-time convergence
+    is the correctness guarantee — this never fails a pull (no index → clean no-op)."""
     from hypermnesic import converge as converge_mod
     from hypermnesic import index
 
@@ -525,6 +526,9 @@ def _cmd_converge(args) -> int:
     res = converge_mod.converge(repo, idx, embedder,   # U1: --now forces a pass
                                 authoring_host=args.authoring_host,
                                 debounce_seconds=(0 if args.now else None),
+                                # not a read: replay the whole delta; the 200-file
+                                # cap guards read-triggered convergence only
+                                max_delta_files=sys.maxsize,
                                 batch=args.batch)
     idx.close()
     if args.json:

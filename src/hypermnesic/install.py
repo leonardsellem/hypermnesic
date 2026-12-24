@@ -69,11 +69,11 @@ def _managed_block(repo: Path) -> str:
     # canonical checkpoint to a commit nobody indexed. `env -u` covers a wheel too old
     # to neutralise it in-process.
     cmd = (f"env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE "
-           f"{shlex.quote(exe)} converge {shlex.quote(str(repo))} >/dev/null 2>&1 || true")
+           f"{shlex.quote(exe)} converge {shlex.quote(str(repo))} --now >/dev/null 2>&1 || true")
     return "\n".join([
         _MANAGED_BEGIN,
-        "# hypermnesic U33: pre-warm the index after a pull. Lazy read-time convergence",
-        "# is the correctness guarantee (FR-R38); this only warms the cache.",
+        "# hypermnesic U33/LS-4758: landing-time full catch-up after a pull. Replays the",
+        "# whole committed delta (no read-path cap); --now skips the read debounce.",
         cmd,
         _MANAGED_END,
         "",

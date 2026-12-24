@@ -79,8 +79,10 @@ Flags: `--no-rebuild`, `--json`.
 ### `converge <repo>`
 Pre-warm: catch the index up to `HEAD`, reconcile the projection against the pass's eligible
 path set, and close a bounded dense slice (the post-merge hook's entrypoint; also a manual
-warm). Reconciliation runs at an unchanged `HEAD` too — a `.gitignore` add/remove and a
-re-admitted file take effect without a Markdown diff — and a failed enumeration or committed
+warm). `converge` is **not a read path**: it replays the whole committed delta however large,
+the `CONVERGE_MAX_DELTA_FILES` guard applying to read-triggered convergence only, while the
+dense fill stays bounded (`CONVERGE_EMBED_BUDGET`). Reconciliation runs at an unchanged
+`HEAD` too — a `.gitignore` add/remove and a re-admitted file take effect without a Markdown diff — and a failed enumeration or committed
 blob read is retryable: nothing is pruned, no checkpoint is published (`status:
 enumeration_failed` / `replay_incomplete`).
 Flags: `--batch N` (chunks per embedding request, default 128; halves adaptively on a
@@ -88,7 +90,7 @@ Flags: `--batch N` (chunks per embedding request, default 128; halves adaptively
 overlay after the committed replay), `--now` (force a non-debounced pass), `--json`.
 `--json` additionally reports `effective_batch` (the batch in force at the end — it equals
 the requested `--batch` when no 429 occurred, and stays the requested value on a
-`debounced`/`lock_busy`/`oversized_delta` result that returns before the dense fill),
+`debounced`/`lock_busy` result that returns before the dense fill),
 `rate_limit_retries` for the bounded dense fill, and `dense_deferred` /
 `dense_deferred_reason`: when another bulk dense pass owns the shared maintenance mutex the
 lexical catch-up and checkpoint still complete, zero provider calls are made, and the next
@@ -227,7 +229,8 @@ Flags: `--grant-store PATH`, `--apply`, `--json`.
 
 ### `install-hooks <repo>`
 Opt-in: install (or uninstall) the post-merge convergence hook. Idempotent,
-non-destructive (managed block).
+non-destructive (managed block). The managed block runs `converge <repo> --now` —
+the landing-time full catch-up, replaying the whole committed delta however large.
 Flags: `--uninstall` (remove only the managed block), `--json`.
 
 ## Plugin hook helper
